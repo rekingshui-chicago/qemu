@@ -1480,9 +1480,158 @@ static TranslationBlock *spec_publish(CPUState *cpu, target_ulong pc,
     return tb;
 }
 
+/*
+ * TB revival for self-modifying code that cycles through a few variants.
+ *
+ * Some guest code is rewritten before every execution with one of a small
+ * set of contents; Win9x's VFLATD does it to the bank switch stub of a
+ * banked display driver, i.e. for every 32K of video memory touched.  Each
+ * rewrite invalidates the TB and the next execution retranslates it.
+ *
+ * An invalidated TB stays in the code buffer until the next tb_flush(), and
+ * its host code depends only on (pc, cs_base, flags, cflags) and the guest
+ * bytes.  For PCs that are translated more than once, remember each TB
+ * together with the bytes it was translated from; when the same contents
+ * come back, link the old TB in again instead of translating.
+ * Single-threaded TCG only (QEMU_TB_REVIVE=0 disables it).
+ */
+typedef struct TBVersion {
+    struct TBVersion *next;
+    TranslationBlock *tb;
+    target_ulong pc, cs_base;
+    uint32_t flags, cflags;
+    tb_page_addr_t phys_pc;
+    uint8_t bytes[];
+} TBVersion;
+
+#define REVIVE_TAB_BITS   12
+#define REVIVE_SEEN_BITS  16
+#define REVIVE_VERSIONS   32
+
+static TBVersion *revive_tab[1 << REVIVE_TAB_BITS];
+static uint32_t *revive_seen;
+static int revive_on = -1;
+static uint64_t revive_hits;
+
+static inline uint32_t revive_hash(target_ulong pc, uint32_t flags)
+{
+    return (uint32_t)(pc ^ (flags * 0x9e3779b1u)) * 2654435761u;
+}
+
+static TranslationBlock *tb_revive(CPUState *cpu, target_ulong pc,
+                                   target_ulong cs_base, uint32_t flags,
+                                   uint32_t cflags, tb_page_addr_t phys_pc,
+                                   const uint8_t *host_pc)
+{
+    uint32_t h = revive_hash(pc, flags);
+    size_t avail = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+    TBVersion *v;
+
+    for (v = revive_tab[h >> (32 - REVIVE_TAB_BITS)]; v; v = v->next) {
+        TranslationBlock *tb = v->tb, *existing;
+
+        if (v->pc != pc || v->flags != flags || v->cs_base != cs_base ||
+            v->cflags != cflags || v->phys_pc != phys_pc ||
+            !(tb->cflags & CF_INVALID) || tb->size > avail ||
+            memcmp(host_pc, v->bytes, tb->size) != 0) {
+            continue;
+        }
+        /* same state as a freshly generated TB, see tb_gen_code() */
+        qatomic_set(&tb->cflags, tb->cflags & ~CF_INVALID);
+        qemu_spin_init(&tb->jmp_lock);
+        tb->jmp_list_head = (uintptr_t)NULL;
+        tb->jmp_list_next[0] = (uintptr_t)NULL;
+        tb->jmp_list_next[1] = (uintptr_t)NULL;
+        tb->jmp_dest[0] = (uintptr_t)NULL;
+        tb->jmp_dest[1] = (uintptr_t)NULL;
+        if (tb->jmp_reset_offset[0] != TB_JMP_RESET_OFFSET_INVALID) {
+            tb_reset_jump(tb, 0);
+        }
+        if (tb->jmp_reset_offset[1] != TB_JMP_RESET_OFFSET_INVALID) {
+            tb_reset_jump(tb, 1);
+        }
+        existing = tb_link_page(tb, phys_pc, -1);
+        if (unlikely(existing != tb)) {
+            qatomic_set(&tb->cflags, tb->cflags | CF_INVALID);
+            return existing;
+        }
+        /* the page is write-protected now; make sure nothing changed */
+        if (unlikely(memcmp(host_pc, v->bytes, tb->size) != 0)) {
+            tb_phys_invalidate(tb, -1);
+            return NULL;
+        }
+        revive_hits++;
+        return tb;
+    }
+    return NULL;
+}
+
+/* called for every synchronously translated single-page TB */
+static void tb_revive_record(TranslationBlock *tb, target_ulong pc,
+                             target_ulong cs_base, uint32_t flags,
+                             uint32_t cflags, tb_page_addr_t phys_pc,
+                             const uint8_t *host_pc)
+{
+    uint32_t h = revive_hash(pc, flags);
+    uint32_t *seen = &revive_seen[h >> (32 - REVIVE_SEEN_BITS)];
+    TBVersion **head = &revive_tab[h >> (32 - REVIVE_TAB_BITS)];
+    TBVersion *v, **pp;
+    int n = 0;
+
+    if (*seen != (uint32_t)(pc ^ flags)) {
+        *seen = (uint32_t)(pc ^ flags);        /* first translation: cheap */
+        return;
+    }
+    v = g_malloc(sizeof(*v) + tb->size);
+    v->tb = tb;
+    v->pc = pc;
+    v->cs_base = cs_base;
+    v->flags = flags;
+    v->cflags = cflags;
+    v->phys_pc = phys_pc;
+    memcpy(v->bytes, host_pc, tb->size);
+    v->next = *head;
+    *head = v;
+    /* bound the chain */
+    for (pp = head; *pp; pp = &(*pp)->next) {
+        if (++n > REVIVE_VERSIONS) {
+            TBVersion *dead = *pp;
+
+            *pp = NULL;
+            while (dead) {
+                TBVersion *next = dead->next;
+
+                g_free(dead);
+                dead = next;
+            }
+            break;
+        }
+    }
+}
+
+static void tb_revive_reset(void)
+{
+    if (!revive_seen) {
+        return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(revive_tab); i++) {
+        TBVersion *v = revive_tab[i];
+
+        revive_tab[i] = NULL;
+        while (v) {
+            TBVersion *next = v->next;
+
+            g_free(v);
+            v = next;
+        }
+    }
+    memset(revive_seen, 0, sizeof(uint32_t) << REVIVE_SEEN_BITS);
+}
+
 /* called from do_tb_flush() around tcg_region_reset_all() */
 void tb_spec_flush_begin(void)
 {
+    tb_revive_reset();
     if (!spec_inited) {
         return;
     }
@@ -1517,11 +1666,11 @@ static void spec_report(int64_t now)
             " (%.1f%% of TBs came from the helper) stale=%" PRIu64
             " | helper translated=%" PRIu64 " scouted=%" PRIu64 " aborted=%" PRIu64
             " requests=%" PRIu64 " dropped=%" PRIu64 " evicted=%" PRIu64 " flushes=%u parkedMB=%zu"
-            " | miss: unpred=%" PRIu64 " (chain=%" PRIu64 ") pending=%" PRIu64 " lost=%" PRIu64 "\n",
+            " revived=%" PRIu64 " | miss: unpred=%" PRIu64 " (chain=%" PRIu64 ") pending=%" PRIu64 " lost=%" PRIu64 "\n",
             spec_n_sync, spec_n_pub,
             100.0 * spec_n_pub / (spec_n_pub + spec_n_sync + 1), spec_n_stale,
             spec_n_xlate, spec_n_scout, spec_n_abort, spec_n_req, spec_n_drop,
-            spec_n_evict, tb_ctx.tb_flush_count, spec_bytes_used >> 20,
+            spec_n_evict, tb_ctx.tb_flush_count, spec_bytes_used >> 20, revive_hits,
             spec_m_unpred, spec_m_chain, spec_m_pending, spec_m_lost);
 }
 
@@ -1594,6 +1743,21 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         spec_stats_on = getenv("QEMU_SPEC_STATS") != NULL;
         if (spec_xlate_on > 0) {
             spec_init(cpu);
+        }
+    }
+    if (unlikely(revive_on < 0)) {
+        const char *e = getenv("QEMU_TB_REVIVE");
+
+        revive_on = !(cflags & CF_PARALLEL) && (!e || atoi(e) > 0);
+        if (revive_on) {
+            revive_seen = g_new0(uint32_t, 1 << REVIVE_SEEN_BITS);
+        }
+    }
+    if (revive_on > 0 && phys_pc != -1 && host_pc &&
+        (cflags & CF_COUNT_MASK) == 0) {
+        tb = tb_revive(cpu, pc, cs_base, flags, cflags, phys_pc, host_pc);
+        if (tb) {
+            return tb;
         }
     }
     if (spec_xlate_on > 0 && phys_pc != -1 &&
@@ -1857,6 +2021,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         return existing_tb;
     }
 #ifndef CONFIG_USER_ONLY
+    if (revive_on > 0 && phys_pc != -1 && host_pc &&
+        tb_page_addr1(tb) == -1 && (cflags & CF_COUNT_MASK) == 0 &&
+        tb->size <= TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK)) {
+        tb_revive_record(tb, pc, cs_base, flags, cflags, phys_pc, host_pc);
+    }
     spec_n_sync++;
     if (unlikely(spec_stats_on)) {
         spec_last_sync = get_clock();
@@ -2464,7 +2633,14 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         }
     } else {
         /* single-threaded TCG: nobody else reads the cache concurrently */
-        memset(jc->array, 0, sizeof(jc->array));
+        if (jc->n_dirty <= TB_JMP_DIRTY_MAX) {
+            for (uint32_t i = 0; i < jc->n_dirty; i++) {
+                jc->array[jc->dirty[i]].tb = NULL;
+            }
+        } else {
+            memset(jc->array, 0, sizeof(jc->array));
+        }
+        jc->n_dirty = 0;
     }
 }
 
