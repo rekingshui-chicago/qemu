@@ -178,23 +178,39 @@ static void merge_exception_flags(CPUX86State *env, uint8_t old_flags)
  */
 #include <float.h>
 
-static int x87_fast_mode = -1;
+static int x87_fast_mode = 1;
 static bool x87_stats_on;
 static uint64_t x87_n_fast, x87_n_slow, x87_n_mismatch, x87_n_prec_s, x87_n_prec_x;
 
+static void __attribute__((constructor)) x87_fast_init(void)
+{
+    const char *e = getenv("QEMU_X87_FAST");
+
+    x87_fast_mode = e ? atoi(e) : 1;
+    x87_stats_on = getenv("QEMU_X87_STATS") != NULL;
+}
+
 static inline int x87_mode(void)
 {
-    if (unlikely(x87_fast_mode < 0)) {
-        const char *e = getenv("QEMU_X87_FAST");
-        x87_fast_mode = e ? atoi(e) : 1;
-        x87_stats_on = getenv("QEMU_X87_STATS") != NULL;
-    }
     return x87_fast_mode;
 }
 
-static void x87_stats_tick(void)
+static void x87_stats_report(void);
+
+static inline void x87_stats_tick(void)
 {
-    if (x87_stats_on && ((x87_n_fast + x87_n_slow) & 0xffffff) == 0) {
+    if (unlikely(x87_stats_on)) {
+        x87_stats_report();
+    }
+}
+
+static void x87_stats_report(void)
+{
+    static uint64_t next = 1 << 24;
+
+    /* the counters are bumped from several places: report on crossing a threshold */
+    if (x87_n_fast + x87_n_slow >= next) {
+        next = x87_n_fast + x87_n_slow + (1 << 24);
         fprintf(stderr, "[x87] fast=%" PRIu64 " slow=%" PRIu64 " (%.1f%% fast)"
                 " mismatch=%" PRIu64 " slow_prec24=%" PRIu64 " slow_prec64=%" PRIu64 "\n",
                 x87_n_fast, x87_n_slow,
@@ -503,6 +519,135 @@ static inline bool x87_st64(CPUX86State *env, floatx80 a, uint64_t *out)
     return true;
 }
 
+
+/*
+ * Compare two floatx80 values that are both normal numbers or zeros: exact,
+ * raises no flags, and needs no conversion (sign, exponent, significand
+ * compare).  NaNs, infinities, denormals and unnormals use softfloat.
+ */
+static inline bool x87_is_normal_or_zero(floatx80 a)
+{
+    int exp = a.high & 0x7fff;
+
+    if (exp == 0) {
+        return a.low == 0;
+    }
+    return exp != 0x7fff && (a.low >> 63);
+}
+
+static inline bool x87_cmp_fast(CPUX86State *env, floatx80 a, floatx80 b,
+                                bool quiet, FloatRelation *rel)
+{
+    int mode = x87_mode();
+    bool sa, sb, lt;
+    int ea, eb;
+    FloatRelation r;
+
+    if (!mode || !x87_is_normal_or_zero(a) || !x87_is_normal_or_zero(b)) {
+        x87_n_slow++;
+        return false;
+    }
+    sa = a.high >> 15;
+    sb = b.high >> 15;
+    ea = a.high & 0x7fff;
+    eb = b.high & 0x7fff;
+    if (ea == 0 && eb == 0) {
+        r = float_relation_equal;               /* +0 == -0 */
+    } else if (sa != sb) {
+        r = sa ? float_relation_less : float_relation_greater;
+    } else if (ea == eb && a.low == b.low) {
+        r = float_relation_equal;
+    } else {
+        lt = ea < eb || (ea == eb && a.low < b.low);    /* |a| < |b| */
+        r = (lt != sa) ? float_relation_less : float_relation_greater;
+    }
+    if (unlikely(mode == 2)) {
+        uint8_t old = save_exception_flags(env);
+        FloatRelation sl = quiet ? floatx80_compare_quiet(a, b, &env->fp_status)
+                                 : floatx80_compare(a, b, &env->fp_status);
+        uint8_t nf = get_float_exception_flags(&env->fp_status);
+        set_float_exception_flags(old, &env->fp_status);
+        if (sl != r || nf) {
+            if (x87_n_mismatch++ < 20) {
+                fprintf(stderr, "[x87] CMP MISMATCH a=%04x:%016" PRIx64
+                        " b=%04x:%016" PRIx64 " fast=%d slow=%d flags=%02x\n",
+                        a.high, a.low, b.high, b.low, r, sl, nf);
+            }
+            r = sl;
+        }
+    }
+    *rel = r;
+    x87_n_fast++;
+    return true;
+}
+
+/*
+ * FIST/FISTT of a value that is exactly a double: round with the host
+ * according to the guest rounding mode (the host always runs in
+ * round-to-nearest-even, which rint() honours).  The only flag such a
+ * conversion can raise is inexact, so it needs FPUS_PE already set and all
+ * exceptions masked, like the arithmetic fast path.  Out-of-range results
+ * (invalid) fall back to softfloat.  @rmode < 0 means "use the guest mode".
+ */
+static inline bool x87_fist_fast(CPUX86State *env, floatx80 a, int rmode,
+                                 double lo, double hi, int64_t *out)
+{
+    int mode = x87_mode();
+    double d, r;
+
+    if (!mode || (env->fpuc & FPUC_EM) != FPUC_EM || !(env->fpus & FPUS_PE) ||
+        !x87_x80_to_double(a, &d)) {
+        x87_n_slow++;
+        return false;
+    }
+    if (rmode < 0) {
+        rmode = get_float_rounding_mode(&env->fp_status);
+    }
+    switch (rmode) {
+    case float_round_nearest_even:
+        r = rint(d);
+        break;
+    case float_round_to_zero:
+        r = trunc(d);
+        break;
+    case float_round_down:
+        r = floor(d);
+        break;
+    case float_round_up:
+        r = ceil(d);
+        break;
+    default:
+        x87_n_slow++;
+        return false;
+    }
+    if (!(r >= lo && r <= hi)) {
+        x87_n_slow++;
+        return false;
+    }
+    *out = (int64_t)r;
+    if (unlikely(mode == 2)) {
+        uint8_t old = save_exception_flags(env);
+        FloatRoundMode saved = get_float_rounding_mode(&env->fp_status);
+        int64_t sl;
+        uint8_t nf;
+
+        set_float_rounding_mode(rmode, &env->fp_status);
+        sl = floatx80_to_int64(a, &env->fp_status);
+        nf = get_float_exception_flags(&env->fp_status);
+        set_float_rounding_mode(saved, &env->fp_status);
+        set_float_exception_flags(old, &env->fp_status);
+        if (sl != *out || (nf & ~float_flag_inexact)) {
+            if (x87_n_mismatch++ < 20) {
+                fprintf(stderr, "[x87] FIST MISMATCH a=%04x:%016" PRIx64
+                        " rmode=%d fast=%" PRId64 " slow=%" PRId64 " flags=%02x\n",
+                        a.high, a.low, rmode, *out, sl, nf);
+            }
+        }
+    }
+    x87_n_fast++;
+    return true;
+}
+
 static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
 {
     return x87_arith(env, X87_DIV, a, b);
@@ -677,8 +822,14 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
 
 int32_t helper_fist_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int32_t val;
+    int64_t fast;
+
+    if (x87_fist_fast(env, ST0, -1, -32768.0, 32767.0, &fast)) {
+        return (int32_t)fast;
+    }
+    old_flags = save_exception_flags(env);
 
     val = floatx80_to_int32(ST0, &env->fp_status);
     if (val != (int16_t)val) {
@@ -691,8 +842,14 @@ int32_t helper_fist_ST0(CPUX86State *env)
 
 int32_t helper_fistl_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int32_t val;
+    int64_t fast;
+
+    if (x87_fist_fast(env, ST0, -1, -2147483648.0, 2147483647.0, &fast)) {
+        return (int32_t)fast;
+    }
+    old_flags = save_exception_flags(env);
 
     val = floatx80_to_int32(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
@@ -704,8 +861,16 @@ int32_t helper_fistl_ST0(CPUX86State *env)
 
 int64_t helper_fistll_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int64_t val;
+    int64_t fast;
+
+    /* +-2^62 keeps well clear of the int64 limits and of double rounding */
+    if (x87_fist_fast(env, ST0, -1, -4611686018427387904.0,
+                      4611686018427387904.0, &fast)) {
+        return fast;
+    }
+    old_flags = save_exception_flags(env);
 
     val = floatx80_to_int64(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
@@ -717,8 +882,14 @@ int64_t helper_fistll_ST0(CPUX86State *env)
 
 int32_t helper_fistt_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int32_t val;
+    int64_t fast;
+
+    if (x87_fist_fast(env, ST0, float_round_to_zero, -32768.0, 32767.0, &fast)) {
+        return (int32_t)fast;
+    }
+    old_flags = save_exception_flags(env);
 
     val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
     if (val != (int16_t)val) {
@@ -731,8 +902,15 @@ int32_t helper_fistt_ST0(CPUX86State *env)
 
 int32_t helper_fisttl_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int32_t val;
+    int64_t fast;
+
+    if (x87_fist_fast(env, ST0, float_round_to_zero, -2147483648.0,
+                      2147483647.0, &fast)) {
+        return (int32_t)fast;
+    }
+    old_flags = save_exception_flags(env);
 
     val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
@@ -834,9 +1012,14 @@ static const int fcom_ccval[4] = {0x0100, 0x4000, 0x0000, 0x4500};
 
 void helper_fcom_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     FloatRelation ret;
 
+    if (x87_cmp_fast(env, ST0, FT0, false, &ret)) {
+        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+        return;
+    }
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare(ST0, FT0, &env->fp_status);
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
     merge_exception_flags(env, old_flags);
@@ -844,9 +1027,14 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
 
 void helper_fucom_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     FloatRelation ret;
 
+    if (x87_cmp_fast(env, ST0, FT0, true, &ret)) {
+        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+        return;
+    }
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
     merge_exception_flags(env, old_flags);
