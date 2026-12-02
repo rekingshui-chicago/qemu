@@ -219,6 +219,26 @@ static bool tb_lookup_cmp(const void *p, const void *d)
     return false;
 }
 
+/*
+ * Second-level TB cache for single-threaded TCG.
+ *
+ * The per-CPU jump cache is indexed by virtual pc and has to be emptied on
+ * every TLB flush.  Guests that flush constantly (Win9x reloads CR3 all the
+ * time) then take the full hash table lookup for every block they run
+ * next.  This cache is checked against the *physical* pc that the lookup
+ * computes anyway, so it stays valid across TLB flushes: an entry is used
+ * only if the TB is still valid (CF_INVALID differs from the requested
+ * cflags), covers a single page, and maps to the same physical address.
+ * TranslationBlocks are only freed by tb_flush(), which clears it.
+ */
+#define TB_L2_BITS 16
+static TranslationBlock *tb_l2_cache[1 << TB_L2_BITS];
+
+void tb_l2_cache_reset(void)
+{
+    memset(tb_l2_cache, 0, sizeof(tb_l2_cache));
+}
+
 static TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                           target_ulong cs_base, uint32_t flags,
                                           uint32_t cflags)
@@ -238,6 +258,25 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
         return NULL;
     }
     desc.page_addr0 = phys_pc;
+    if (!(cflags & CF_PARALLEL)) {
+        /* second-level cache: survives TLB flushes, see tb_l2_cache */
+        unsigned l2 = ((uint32_t)(pc ^ (flags * 0x9e3779b1u)) * 2654435761u)
+                      >> (32 - TB_L2_BITS);
+        TranslationBlock *tb = tb_l2_cache[l2];
+
+        if (tb && tb->pc == pc && tb_page_addr0(tb) == phys_pc &&
+            tb->cs_base == cs_base && tb->flags == flags &&
+            tb->trace_vcpu_dstate == desc.trace_vcpu_dstate &&
+            tb_cflags(tb) == cflags) {
+            return tb;
+        }
+        h = tb_hash_func(phys_pc, pc, flags, cflags, *cpu->trace_dstate);
+        tb = qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
+        if (tb && tb_page_addr1(tb) == -1) {
+            tb_l2_cache[l2] = tb;
+        }
+        return tb;
+    }
     h = tb_hash_func(phys_pc, pc,
                      flags, cflags, *cpu->trace_dstate);
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);

@@ -129,4 +129,6 @@ static inline target_ulong log_pc(CPUState *cpu, const TranslationBlock *tb)
 #endif
 }
 
+void tb_l2_cache_reset(void);
+
 #endif /* ACCEL_TCG_INTERNAL_H */

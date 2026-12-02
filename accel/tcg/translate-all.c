@@ -1632,6 +1632,7 @@ static void tb_revive_reset(void)
 void tb_spec_flush_begin(void)
 {
     tb_revive_reset();
+    tb_l2_cache_reset();
     if (!spec_inited) {
         return;
     }
