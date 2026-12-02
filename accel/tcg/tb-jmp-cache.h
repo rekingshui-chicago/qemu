@@ -9,7 +9,13 @@
 #ifndef ACCEL_TCG_TB_JMP_CACHE_H
 #define ACCEL_TCG_TB_JMP_CACHE_H
 
-#define TB_JMP_CACHE_BITS 12
+/*
+ * 14 bits: 128 slots per 4K page (TB_JMP_PAGE_BITS = 7).  Guests made of
+ * very small TBs (Windows 9x averages ~11 bytes per TB) put far more than
+ * 64 TB entry points on a hot page, which guarantees conflict misses with
+ * the previous 12-bit geometry.
+ */
+#define TB_JMP_CACHE_BITS 14
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
 /*

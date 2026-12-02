@@ -1581,8 +1581,13 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
+    if (cpu->tcg_cflags & CF_PARALLEL) {
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            qatomic_set(&jc->array[i].tb, NULL);
+        }
+    } else {
+        /* single-threaded TCG: nobody else reads the cache concurrently */
+        memset(jc->array, 0, sizeof(jc->array));
     }
 }
 
