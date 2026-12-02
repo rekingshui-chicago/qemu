@@ -234,11 +234,6 @@ STUB_HELPER(wrmsr, TCGv_env env)
 static void gen_eob(DisasContext *s);
 static void gen_jr(DisasContext *s);
 static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num);
-
-/* accel/tcg/translate-all.c: speculation oracle (measurement only) */
-extern int spec_oracle_on;
-extern target_ulong spec_oracle_succ[8];
-extern int spec_oracle_nsucc;
 static void gen_jmp_rel_csize(DisasContext *s, int diff, int tb_num);
 static void gen_op(DisasContext *s1, int op, MemOp ot, int d);
 static void gen_exception_gpf(DisasContext *s);
@@ -2145,6 +2140,9 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
          * caused by the instruction being too long.
          * This can happen even if the operand is only one byte long!
          */
+        if (unlikely(tcg_spec_mode)) {
+            siglongjmp(tcg_ctx->jmp_trans, -3);
+        }
         if (((s->pc - 1) ^ (pc - 1)) & TARGET_PAGE_MASK) {
             volatile uint8_t unused =
                 cpu_ldub_code(env, (s->pc - 1) & TARGET_PAGE_MASK);
@@ -3034,10 +3032,9 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
     target_ulong new_pc = s->pc + diff;
     target_ulong new_eip = new_pc - s->cs_base;
 
-    /* measurement only: remember statically known successors (QEMU_SPEC_ORACLE) */
-    if (unlikely(spec_oracle_on > 0) &&
-        spec_oracle_nsucc < ARRAY_SIZE(spec_oracle_succ) - 1) {
-        spec_oracle_succ[spec_oracle_nsucc++] = new_pc;
+    /* remember statically known successors (speculative translation, oracle) */
+    if (tcg_spec_nsucc < ARRAY_SIZE(tcg_spec_succ) - 1) {
+        tcg_spec_succ[tcg_spec_nsucc++] = new_pc;
     }
 
     /* In 64-bit mode, operand size is fixed at 64 bits. */
@@ -7124,7 +7121,16 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     /* select memory access functions */
     dc->mem_index = 0;
 #ifdef CONFIG_SOFTMMU
-    dc->mem_index = cpu_mmu_index(env, false);
+    /*
+     * Same value as cpu_mmu_index(env, false), computed from the TB flags
+     * (which carry hflags and EFLAGS.AC) so that it does not depend on the
+     * live CPU state: required for translation on a helper thread.
+     */
+    dc->mem_index =
+        ((flags & HF_CPL_MASK) == 3 ? MMU_USER64_IDX :
+         !(flags & HF_SMAP_MASK) ? MMU_KNOSMAP64_IDX :
+         (flags & AC_MASK) ? MMU_KNOSMAP64_IDX : MMU_KSMAP64_IDX) +
+        ((flags & HF_CS64_MASK) ? 0 : 1);
 #endif
     dc->cpuid_features = env->features[FEAT_1_EDX];
     dc->cpuid_ext_features = env->features[FEAT_1_ECX];

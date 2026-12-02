@@ -11,6 +11,17 @@
 #define EXEC__TRANSLATOR_H
 
 /*
+ * Speculative translation support.  tcg_spec_mode is set on the helper
+ * thread: the translator must then not touch the vCPU's TLB or env, and
+ * aborts (siglongjmp(tcg_ctx->jmp_trans, -3)) where it would have to.
+ * tcg_spec_succ[] collects the statically known successors of the TB being
+ * translated (filled by the target front end).
+ */
+extern __thread bool tcg_spec_mode;
+extern __thread uint64_t tcg_spec_succ[8];
+extern __thread int tcg_spec_nsucc;
+
+/*
  * Include this header from a target-specific file, and add a
  *
  *     DisasContextBase base;

@@ -147,6 +147,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int max_insns,
 #endif
 }
 
+__thread bool tcg_spec_mode;
+__thread uint64_t tcg_spec_succ[8];
+__thread int tcg_spec_nsucc;
+
 static void *translator_access(CPUArchState *env, DisasContextBase *db,
                                target_ulong pc, size_t len)
 {
@@ -166,6 +170,10 @@ static void *translator_access(CPUArchState *env, DisasContextBase *db,
         host = db->host_addr[0];
         base = db->pc_first;
     } else {
+        if (unlikely(tcg_spec_mode)) {
+            /* a second page needs the vCPU's TLB: give up on this TB */
+            siglongjmp(tcg_ctx->jmp_trans, -3);
+        }
         host = db->host_addr[1];
         base = TARGET_PAGE_ALIGN(db->pc_first);
         if (host == NULL) {

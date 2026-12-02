@@ -680,8 +680,9 @@ static void tcg_context_init(unsigned max_cpus)
     tcg_cur_ctxs = 1;
     tcg_max_ctxs = 1;
 #else
-    tcg_max_ctxs = max_cpus;
-    tcg_ctxs = g_new0(TCGContext *, max_cpus);
+    /* + 2: room for speculative-translation helper threads */
+    tcg_max_ctxs = max_cpus + 2;
+    tcg_ctxs = g_new0(TCGContext *, max_cpus + 2);
 #endif
 
     tcg_debug_assert(!tcg_regset_test_reg(s->reserved_regs, TCG_AREG0));

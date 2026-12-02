@@ -65,6 +65,8 @@ extern void *l1_map[V_L1_MAX_SIZE];
 
 PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc);
 bool tb_page_write_misses_code(tb_page_addr_t start, int len);
+void tb_spec_flush_begin(void);
+void tb_spec_flush_end(void);
 
 static inline PageDesc *page_find(tb_page_addr_t index)
 {

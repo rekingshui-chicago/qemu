@@ -413,6 +413,17 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_cpus)
      */
     /* Use a single region if all we have is one vCPU thread */
     if (max_cpus == 1 || !qemu_tcg_mttcg_enabled()) {
+        const char *e = getenv("QEMU_SPEC_XLATE");
+
+        if (e && atoi(e) > 0) {
+            /*
+             * Speculative translation: the helper thread needs regions of
+             * its own.  Regions are handed out on demand, so use many small
+             * ones rather than splitting the buffer in two.
+             */
+            n_regions = tb_size / (8 * MiB);
+            return MAX(4, MIN(n_regions, 128));
+        }
         return 1;
     }
 

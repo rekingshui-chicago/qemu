@@ -18,6 +18,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
 
 #define NO_CPU_IO_DEFS
 #include "trace.h"
@@ -61,6 +63,7 @@
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
+#include "qemu/cacheflush.h"
 #include "internal.h"
 
 /* make various TB consistency checks */
@@ -751,6 +754,9 @@ extern int spec_oracle_on;
 static int64_t so_fe_ns, so_be_ns, so_link_ns, so_mark;
 static inline int64_t so_cpu_ns(void);
 
+/* helper thread: run the front end only, to learn where a TB ends */
+static __thread bool spec_scout_only;
+
 static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
                            target_ulong pc, void *host_pc,
                            int *max_insns, int64_t *ti)
@@ -770,6 +776,9 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     assert(tb->size != 0);
     tcg_ctx->cpu = NULL;
     *max_insns = tb->icount;
+    if (unlikely(spec_scout_only)) {
+        return 0;
+    }
     if (unlikely(spec_oracle_on > 0)) {
         int64_t n = so_cpu_ns();
         int r;
@@ -806,8 +815,6 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
  * with the thread CPU clock, so its share of vCPU time is exact.
  */
 int spec_oracle_on = -1;
-target_ulong spec_oracle_succ[8];
-int spec_oracle_nsucc;
 
 #define SPEC_ORACLE_BITS 20
 static struct {
@@ -873,6 +880,651 @@ static void so_report(int64_t now)
             so_fe_ns / 1e3 / so_tbs, so_be_ns / 1e3 / so_tbs, so_link_ns / 1e3 / so_tbs);
 }
 
+
+/*
+ * Speculative translation on a helper thread (QEMU_SPEC_XLATE=1).
+ *
+ * The vCPU thread is the only one that executes guest code, but three host
+ * cores sit idle while it stops to translate.  Helper threads translate
+ * ahead of it (QEMU_SPEC_XLATE=<number of helpers, 1-2>, default off):
+ *
+ *  - seed (vCPU, in tb_gen_code): every TB the vCPU translates or publishes
+ *    is pushed to a ring together with its statically known successors.
+ *  - walk (helper): starting from the newest seed, scout the same-page
+ *    control flow graph (front end only), then translate it beginning a few
+ *    steps ahead of the vCPU.  A walk is abandoned when a newer seed
+ *    arrives; older seeds are finished when there is time.
+ *  - prepare (helper): copy the guest bytes (a snapshot), run front end,
+ *    optimiser and back end in the helper's own TCGContext, emitting
+ *    relocatable host code into a scratch region, and park code + snapshot
+ *    on the heap in spec_ready.  The helper never touches PageDescs, the TB
+ *    hash table, the jump cache, the vCPU's TLB/env or the shared code
+ *    buffer; the translator aborts (-3) where it would need a second page
+ *    or the TLB.
+ *  - publish (vCPU, in tb_gen_code): take a parked translation with the
+ *    same key and physical address, copy it into the vCPU's code region
+ *    exactly where a synchronous translation would have gone, insert and
+ *    link it (which write-protects the page), and only then compare the
+ *    current guest bytes with the snapshot.  A write before the link is
+ *    caught by the compare; a write after it is caught by normal
+ *    invalidation.  On any mismatch the TB is invalidated and translation
+ *    happens synchronously as before.
+ *
+ * tb_flush quiesces the helpers (spec_lock) around tcg_region_reset_all().
+ * QEMU_SPEC_STATS=1 prints counters, QEMU_SPEC_DEPTH / QEMU_SPEC_MB tune
+ * the look-ahead depth and the memory budget for parked translations.
+ */
+typedef struct SpecReq {
+    target_ulong pc, cs_base;
+    uint32_t flags, cflags, tdstate, gen;
+    tb_page_addr_t phys_pc;
+    uint8_t *host;
+    int depth;
+} SpecReq;
+
+typedef struct SpecInfo {
+    struct rcu_head rcu;
+    TranslationBlock tb;            /* template for the published TB */
+    uintptr_t old_tb;               /* TB address embedded in the host code */
+    uint32_t code_size, search_size, pool_off, total;
+    uint8_t data[];                 /* host code, search data, guest bytes */
+} SpecInfo;
+
+#define SPEC_RING_SIZE   8192
+#define SPEC_TAB_BITS    20
+#define SPEC_TAB_SIZE    (1 << SPEC_TAB_BITS)
+#define SPEC_LOCALQ_SIZE 1024
+#define SPEC_WALK_MAX    96
+#define SPEC_MAX_HELPERS 2
+#define SPEC_BACKLOG     64
+#define SPEC_PROBES      4
+
+int spec_xlate_on = -1;
+static bool spec_inited, spec_stats_on;
+static SpecReq spec_ring[SPEC_RING_SIZE];
+static unsigned spec_head;                      /* vCPU pushes seeds */
+static SpecInfo **spec_ready;
+static uint32_t *spec_done;                     /* helper: already translated */
+static uint32_t *spec_known;                    /* helper: queued for exploration */
+typedef struct SpecSucc {
+    uint32_t key;
+    uint16_t off[4];                            /* same-page successors */
+    uint8_t n;
+} SpecSucc;
+static SpecSucc *spec_succ;                     /* static CFG, by spec_hash */
+static int spec_depth = 6;
+static uint64_t spec_m_unpred, spec_m_pending, spec_m_lost, spec_m_chain;
+static int64_t spec_last_sync;
+static uint64_t spec_n_scout, spec_n_evict;
+static uint32_t spec_gen;
+static QemuMutex spec_lock[SPEC_MAX_HELPERS];
+static int spec_nhelpers;
+static size_t spec_bytes_used, spec_budget;      /* parked translations */
+static QemuEvent spec_ev;
+static CPUState *spec_cpu;
+static uint64_t spec_n_req, spec_n_drop, spec_n_xlate, spec_n_abort,
+                spec_n_pub, spec_n_stale, spec_n_sync;
+static int64_t spec_next_report;
+
+static void spec_set_succ(unsigned h, uint32_t key, target_ulong pc,
+                          const target_ulong *succ, int nsucc)
+{
+    SpecSucc e = { .key = key };
+
+    for (int i = 0; i < nsucc && e.n < ARRAY_SIZE(e.off); i++) {
+        if (((succ[i] ^ pc) & TARGET_PAGE_MASK) == 0) {
+            e.off[e.n++] = succ[i] & ~TARGET_PAGE_MASK;
+        }
+    }
+    /* racy by design: a torn entry only costs a useless speculation */
+    spec_succ[h] = e;
+}
+
+static inline unsigned spec_hash(target_ulong pc, uint32_t flags)
+{
+    return ((uint32_t)(pc ^ (flags * 0x9e3779b1u)) * 2654435761u)
+           >> (32 - SPEC_TAB_BITS);
+}
+
+/* vCPU thread: it owns @info exclusively after claiming it */
+static void spec_free(SpecInfo *info)
+{
+    qatomic_sub(&spec_bytes_used, info->total);
+    g_free(info);
+}
+
+/* helper threads: the vCPU may still be looking at @info */
+static void spec_free_deferred(SpecInfo *info)
+{
+    qatomic_sub(&spec_bytes_used, info->total);
+    g_free_rcu(info, rcu);
+}
+
+/* helper threads: keep the parked translations within the memory budget */
+static void spec_evict(void)
+{
+    static unsigned hand;
+
+    for (int n = 0; n < SPEC_TAB_SIZE &&
+         qatomic_read(&spec_bytes_used) > spec_budget - spec_budget / 8; n++) {
+        unsigned i = qatomic_fetch_inc(&hand) & (SPEC_TAB_SIZE - 1);
+        SpecInfo *old = qatomic_xchg(&spec_ready[i], NULL);
+
+        if (old) {
+            spec_free_deferred(old);
+            spec_n_evict++;
+        }
+    }
+}
+
+/*
+ * helper thread: translate one block.  The host code is generated in the
+ * helper's scratch region in relocatable form (see tcg_spec_mode in the
+ * backend) and parked on the heap; the vCPU copies it to its final place
+ * when it publishes it, so helper output costs no code buffer space and
+ * published TBs are laid out exactly like synchronously translated ones.
+ */
+static bool spec_translate(const SpecReq *r)
+{
+    static __thread TranslationBlock stb;
+    TranslationBlock *tb = &stb;
+    CPUArchState *env = spec_cpu->env_ptr;
+    unsigned h = spec_hash(r->pc, r->flags);
+    size_t avail = TARGET_PAGE_SIZE - (r->pc & ~TARGET_PAGE_MASK);
+    uint8_t buf[TARGET_PAGE_SIZE];
+    target_ulong succ[ARRAY_SIZE(tcg_spec_succ)];
+    tcg_insn_unit *gen_code_buf;
+    int gen_code_size, search_size, max_insns = TCG_MAX_INSNS, n, i;
+    SpecInfo *info, *old;
+    int64_t ti = 0;
+
+    /* claim it, so that the other helper does not translate it as well */
+    spec_done[h] = (uint32_t)(r->pc ^ r->flags);
+
+    memcpy(buf, r->host, avail);                /* snapshot of the guest code */
+
+    gen_code_buf = tcg_ctx->code_gen_ptr;       /* scratch: never advanced */
+    memset(tb, 0, sizeof(*tb));
+    tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);
+    tb->pc = r->pc;
+    tb->cs_base = r->cs_base;
+    tb->flags = r->flags;
+    tb->cflags = r->cflags;
+    tb->trace_vcpu_dstate = r->tdstate;
+    tb_set_page_addr0(tb, r->phys_pc);
+    tb_set_page_addr1(tb, -1);
+    tcg_ctx->tb_cflags = r->cflags;
+
+ retry:
+    tcg_spec_nsucc = 0;
+    gen_code_size = setjmp_gen_code(env, tb, r->pc, buf, &max_insns, &ti);
+    if (unlikely(gen_code_size < 0)) {
+        if (gen_code_size == -2 && max_insns > 1) {
+            max_insns /= 2;
+            goto retry;
+        }
+        spec_n_abort++;                         /* -1 overflow, -3 needs TLB */
+        return false;
+    }
+    search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
+    if (unlikely(search_size < 0) || tb_page_addr1(tb) != -1 ||
+        tb->size > avail) {
+        spec_n_abort++;
+        return false;
+    }
+    tb->tc.size = gen_code_size;
+
+    info = g_malloc(sizeof(*info) + gen_code_size + search_size + tb->size);
+    info->tb = *tb;
+    info->old_tb = (uintptr_t)tb;
+    info->code_size = gen_code_size;
+    info->search_size = search_size;
+    info->pool_off = tcg_ctx->data_gen_ptr
+        ? (void *)tcg_ctx->data_gen_ptr - (void *)gen_code_buf : gen_code_size;
+    info->total = sizeof(*info) + gen_code_size + search_size + tb->size;
+    memcpy(info->data, gen_code_buf, gen_code_size + search_size);
+    memcpy(info->data + gen_code_size + search_size, buf, tb->size);
+    qatomic_add(&spec_bytes_used, info->total);
+
+    /* successors: direct targets seen by the front end + fall-through */
+    n = tcg_spec_nsucc;
+    for (i = 0; i < n; i++) {
+        succ[i] = tcg_spec_succ[i];
+    }
+    if (n < ARRAY_SIZE(succ)) {
+        succ[n++] = r->pc + tb->size;
+    }
+    spec_set_succ(h, (uint32_t)(r->pc ^ r->flags), r->pc, succ, n);
+    spec_n_xlate++;
+
+    /* park it in the first free slot of its probe window */
+    for (i = 0; i < SPEC_PROBES; i++) {
+        if (qatomic_cmpxchg(&spec_ready[(h + i) & (SPEC_TAB_SIZE - 1)],
+                            NULL, info) == NULL) {
+            break;
+        }
+    }
+    if (i == SPEC_PROBES) {
+        old = qatomic_xchg(&spec_ready[h], info);
+        if (old) {
+            spec_free_deferred(old);
+        }
+    }
+    if (unlikely(qatomic_read(&spec_bytes_used) > spec_budget)) {
+        spec_evict();
+    }
+    return true;
+}
+
+/* helper thread: decode one block without generating code; record its successors */
+static bool spec_scout(const SpecReq *r, unsigned h)
+{
+    CPUArchState *env = spec_cpu->env_ptr;
+    size_t avail = TARGET_PAGE_SIZE - (r->pc & ~TARGET_PAGE_MASK);
+    uint8_t buf[TARGET_PAGE_SIZE];
+    target_ulong succ[ARRAY_SIZE(tcg_spec_succ)];
+    TranslationBlock stb;
+    int max_insns = TCG_MAX_INSNS, ret, n;
+    int64_t ti = 0;
+
+    memcpy(buf, r->host, avail);
+    memset(&stb, 0, sizeof(stb));
+    stb.pc = r->pc;
+    stb.cs_base = r->cs_base;
+    stb.flags = r->flags;
+    stb.cflags = r->cflags;
+    stb.trace_vcpu_dstate = r->tdstate;
+    stb.tc.ptr = tcg_splitwx_to_rx(tcg_ctx->code_gen_ptr);
+    tb_set_page_addr0(&stb, r->phys_pc);
+    tb_set_page_addr1(&stb, -1);
+    tcg_ctx->tb_cflags = r->cflags;
+
+    tcg_spec_nsucc = 0;
+    spec_scout_only = true;
+    ret = setjmp_gen_code(env, &stb, r->pc, buf, &max_insns, &ti);
+    spec_scout_only = false;
+    if (ret < 0 || tb_page_addr1(&stb) != -1 || stb.size > avail) {
+        return false;
+    }
+    n = tcg_spec_nsucc;
+    for (int i = 0; i < n; i++) {
+        succ[i] = tcg_spec_succ[i];
+    }
+    if (n < ARRAY_SIZE(succ)) {
+        succ[n++] = r->pc + stb.size;
+    }
+    spec_set_succ(h, (uint32_t)(r->pc ^ r->flags), r->pc, succ, n);
+    spec_n_scout++;
+    return true;
+}
+
+/*
+ * helper thread: the vCPU has just reached @seed.  Make sure everything
+ * within spec_depth steps of it in the page's static control flow graph is
+ * translated.
+ *
+ * On new code the vCPU needs the direct successor of the seed within
+ * microseconds and translates it itself, so translating that block here
+ * only duplicates work and leaves the helper one block behind for ever.
+ * Instead the window is first scouted (front end only, about a fifth of
+ * the cost) to find the block boundaries, then translated starting two
+ * steps ahead of the vCPU, with the direct successors last.
+ */
+static bool spec_walk(const SpecReq *seed, unsigned head)
+{
+    struct { uint16_t off; uint8_t depth; bool dead; } q[SPEC_WALK_MAX];
+    int qh = 0, qt = 0;
+    target_ulong poff = seed->pc & ~TARGET_PAGE_MASK;
+    target_ulong page = seed->pc & TARGET_PAGE_MASK;
+    SpecReq r = *seed;
+
+    q[qt].off = poff;
+    q[qt].dead = false;
+    q[qt++].depth = 0;
+    while (qh < qt) {
+        unsigned off = q[qh].off, depth = q[qh].depth;
+        target_ulong pc = page | off;
+        uint32_t key = (uint32_t)(pc ^ seed->flags);
+        unsigned h = spec_hash(pc, seed->flags);
+        SpecSucc e = spec_succ[h];
+
+        if (e.key != key) {
+            if (qatomic_read(&spec_head) != head) {
+                return false;                   /* the vCPU has moved on */
+            }
+            r.pc = pc;
+            r.phys_pc = seed->phys_pc + (int)(off - poff);
+            r.host = seed->host + (int)(off - poff);
+            if (!spec_scout(&r, h)) {
+                q[qh++].dead = true;
+                continue;
+            }
+            e = spec_succ[h];
+        }
+        qh++;
+        if (e.key != key || depth >= spec_depth) {
+            continue;
+        }
+        for (int i = 0; i < e.n && i < ARRAY_SIZE(e.off); i++) {
+            unsigned o = e.off[i] & ~TARGET_PAGE_MASK;
+            int k;
+
+            for (k = 0; k < qt && q[k].off != o; k++) {
+            }
+            if (k == qt && qt < SPEC_WALK_MAX) {
+                spec_known[spec_hash(page | o, seed->flags)] =
+                    (uint32_t)((page | o) ^ seed->flags);
+                q[qt].off = o;
+                q[qt].dead = false;
+                q[qt++].depth = depth + 1;
+            }
+        }
+    }
+
+    /* three steps ahead and beyond first, then depth 2, then depth 1 */
+    for (int pass = 3; pass > 0; pass--) {
+        for (int k = 1; k < qt; k++) {
+            unsigned off = q[k].off;
+            target_ulong pc = page | off;
+            unsigned h = spec_hash(pc, seed->flags);
+
+            if (q[k].dead || MIN(q[k].depth, 3) != pass ||
+                spec_done[h] == (uint32_t)(pc ^ seed->flags)) {
+                continue;
+            }
+            r.pc = pc;
+            r.phys_pc = seed->phys_pc + (int)(off - poff);
+            r.host = seed->host + (int)(off - poff);
+            spec_translate(&r);
+            if (qatomic_read(&spec_head) != head) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void *spec_thread_fn(void *arg)
+{
+    int me = (uintptr_t)arg;
+    unsigned floor = 0;                 /* seeds below this are fully done */
+
+    rcu_register_thread();
+    tcg_register_thread();
+    tcg_spec_mode = true;
+    /* background work: never compete with the I/O thread for a core */
+    if (nice(10) == -1) {
+        /* not fatal */
+    }
+
+    for (;;) {
+        unsigned h = qatomic_read(&spec_head), lo;
+        bool preempted = false;
+
+        if (h == floor) {
+            qemu_event_reset(&spec_ev);
+            if (qatomic_read(&spec_head) == h) {
+                qemu_event_wait(&spec_ev);
+            }
+            continue;
+        }
+        /*
+         * Newest seed first: that is where the vCPU is now.  Older seeds
+         * (the arms it did not take) are finished when there is time; a
+         * walk is abandoned as soon as a newer seed shows up.
+         */
+        lo = h - floor > SPEC_BACKLOG ? h - SPEC_BACKLOG : floor;
+        qemu_mutex_lock(&spec_lock[me]);
+        for (unsigned i = h; i != lo; i--) {
+            SpecReq r = spec_ring[(i - 1) % SPEC_RING_SIZE];
+
+            if (qatomic_read(&spec_head) - i > SPEC_RING_SIZE / 2 ||
+                r.gen != spec_gen) {
+                continue;
+            }
+            if (!spec_walk(&r, h)) {
+                preempted = true;
+                break;
+            }
+        }
+        qemu_mutex_unlock(&spec_lock[me]);
+        if (!preempted) {
+            floor = h;
+        }
+    }
+    return NULL;
+}
+
+static void spec_init(CPUState *cpu)
+{
+    static QemuThread th[SPEC_MAX_HELPERS];
+
+    spec_cpu = cpu;
+    spec_ready = g_new0(SpecInfo *, SPEC_TAB_SIZE);
+    spec_succ = g_new0(SpecSucc, SPEC_TAB_SIZE);
+    if (getenv("QEMU_SPEC_DEPTH")) {
+        spec_depth = atoi(getenv("QEMU_SPEC_DEPTH"));
+    }
+    spec_done = g_new0(uint32_t, SPEC_TAB_SIZE);
+    spec_known = g_new0(uint32_t, SPEC_TAB_SIZE);
+    spec_stats_on = getenv("QEMU_SPEC_STATS") != NULL;
+    spec_nhelpers = MIN(spec_xlate_on, SPEC_MAX_HELPERS);
+    spec_budget = (size_t)192 << 20;
+    if (getenv("QEMU_SPEC_MB")) {
+        spec_budget = (size_t)atoi(getenv("QEMU_SPEC_MB")) << 20;
+    }
+    qemu_event_init(&spec_ev, false);
+    for (int i = 0; i < spec_nhelpers; i++) {
+        qemu_mutex_init(&spec_lock[i]);
+    }
+    spec_inited = true;
+    for (int i = 0; i < spec_nhelpers; i++) {
+        qemu_thread_create(&th[i], "tb-spec", spec_thread_fn,
+                           (void *)(uintptr_t)i, QEMU_THREAD_DETACHED);
+    }
+}
+
+/*
+ * vCPU thread: tell the helper that we have just reached this TB.
+ * @nsucc >= 0: we translated it ourselves, record its successors.
+ */
+static void spec_request(CPUState *cpu, target_ulong pc, target_ulong cs_base,
+                         uint32_t flags, uint32_t cflags,
+                         tb_page_addr_t phys_pc, uint8_t *host_pc,
+                         const target_ulong *succ, int nsucc)
+{
+    unsigned head;
+    SpecReq *r;
+
+    if (cflags != cpu->tcg_cflags || phys_pc == -1 || !host_pc) {
+        return;
+    }
+#ifdef TARGET_I386
+    if (flags & (TF_MASK | RF_MASK | HF_INHIBIT_IRQ_MASK)) {
+        return;                                 /* successors differ in flags */
+    }
+#endif
+    if (nsucc >= 0) {
+        spec_set_succ(spec_hash(pc, flags), (uint32_t)(pc ^ flags), pc,
+                      succ, nsucc);
+    }
+    head = spec_head;
+    r = &spec_ring[head % SPEC_RING_SIZE];
+    r->pc = pc;
+    r->cs_base = cs_base;
+    r->flags = flags;
+    r->cflags = cflags;
+    r->tdstate = *cpu->trace_dstate;
+    r->gen = spec_gen;
+    r->phys_pc = phys_pc;
+    r->host = host_pc;
+    r->depth = 0;
+    qatomic_set(&spec_head, head + 1);
+    spec_n_req++;
+    qemu_event_set(&spec_ev);
+}
+
+/* vCPU thread: use a translation prepared by the helper, if it is still valid */
+static TranslationBlock *spec_publish(CPUState *cpu, target_ulong pc,
+                                      target_ulong cs_base, uint32_t flags,
+                                      uint32_t cflags, tb_page_addr_t phys_pc,
+                                      uint8_t *host_pc)
+{
+    unsigned h = spec_hash(pc, flags);
+    TranslationBlock *tb, *existing;
+    SpecInfo *info = NULL;
+    tcg_insn_unit *buf;
+    size_t need;
+    int i;
+
+    /* helpers free parked entries via RCU; we are inside cpu_exec's section */
+    for (i = 0; i < SPEC_PROBES; i++) {
+        info = qatomic_read(&spec_ready[(h + i) & (SPEC_TAB_SIZE - 1)]);
+        if (info && info->tb.pc == pc && info->tb.cs_base == cs_base &&
+            info->tb.flags == flags && info->tb.cflags == cflags) {
+            break;
+        }
+    }
+    if (i == SPEC_PROBES) {
+        uint32_t key = (uint32_t)(pc ^ flags);
+
+        if (spec_done[h] == key) {
+            spec_m_lost++;
+        } else if (spec_known[h] == key) {
+            spec_m_pending++;
+        } else {
+            spec_m_unpred++;
+            if (spec_stats_on && get_clock() - spec_last_sync < 100000) {
+                spec_m_chain++;
+            }
+        }
+        /* tell the helper not to bother: we translate this one ourselves */
+        spec_done[h] = key;
+        return NULL;
+    }
+    if (qatomic_cmpxchg(&spec_ready[(h + i) & (SPEC_TAB_SIZE - 1)], info,
+                        NULL) != info) {
+        return NULL;
+    }
+    if (tb_page_addr0(&info->tb) != phys_pc ||
+        info->tb.trace_vcpu_dstate != *cpu->trace_dstate) {
+        spec_n_stale++;
+        spec_free(info);
+        return NULL;
+    }
+
+    /* place it exactly as tb_gen_code() would have */
+    need = info->code_size + info->search_size;
+    for (;;) {
+        tb = tcg_tb_alloc(tcg_ctx);
+        if (unlikely(!tb)) {
+            spec_free(info);
+            return NULL;                        /* caller flushes */
+        }
+        buf = tcg_ctx->code_gen_ptr;
+        if ((void *)buf + need <= tcg_ctx->code_gen_highwater) {
+            break;
+        }
+    }
+    memcpy(tb, &info->tb, sizeof(*tb));
+    tb->tc.ptr = tcg_splitwx_to_rx(buf);
+    memcpy(buf, info->data, need);
+    /* exit_tb returns the TB address: it lives in the constant pool */
+    for (uint32_t off = info->pool_off; off + 8 <= info->code_size; off += 8) {
+        uint64_t *p = (void *)buf + off;
+
+        if ((*p & ~(uint64_t)3) == info->old_tb) {
+            *p = (uintptr_t)tb | (*p & 3);
+        }
+    }
+    flush_idcache_range((uintptr_t)tb->tc.ptr, (uintptr_t)buf,
+                        info->code_size);
+    qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
+        ROUND_UP((uintptr_t)buf + need, CODE_GEN_ALIGN));
+
+    qemu_spin_init(&tb->jmp_lock);
+    tb->jmp_list_head = (uintptr_t)NULL;
+    tb->jmp_list_next[0] = (uintptr_t)NULL;
+    tb->jmp_list_next[1] = (uintptr_t)NULL;
+    tb->jmp_dest[0] = (uintptr_t)NULL;
+    tb->jmp_dest[1] = (uintptr_t)NULL;
+    if (tb->jmp_reset_offset[0] != TB_JMP_RESET_OFFSET_INVALID) {
+        tb_reset_jump(tb, 0);
+    }
+    if (tb->jmp_reset_offset[1] != TB_JMP_RESET_OFFSET_INVALID) {
+        tb_reset_jump(tb, 1);
+    }
+
+    tcg_tb_insert(tb);
+    existing = tb_link_page(tb, phys_pc, -1);
+    if (unlikely(existing != tb)) {
+        uintptr_t orig_aligned = (uintptr_t)buf;
+
+        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
+        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        tcg_tb_remove(tb);
+        spec_free(info);
+        return existing;
+    }
+    /* the page is write-protected now: any earlier write shows up here */
+    if (unlikely(memcmp(host_pc, info->data + need, tb->size) != 0)) {
+        spec_n_stale++;
+        spec_free(info);
+        tb_phys_invalidate(tb, -1);
+        return NULL;
+    }
+    spec_n_pub++;
+    spec_free(info);
+    /* keep the helper running ahead of us */
+    spec_request(cpu, pc, cs_base, flags, cflags, phys_pc, host_pc, NULL, -1);
+    return tb;
+}
+
+/* called from do_tb_flush() around tcg_region_reset_all() */
+void tb_spec_flush_begin(void)
+{
+    if (!spec_inited) {
+        return;
+    }
+    for (int i = 0; i < spec_nhelpers; i++) {
+        qemu_mutex_lock(&spec_lock[i]);         /* helpers are between jobs */
+    }
+    spec_gen++;
+    for (int i = 0; i < SPEC_TAB_SIZE; i++) {
+        SpecInfo *info = qatomic_xchg(&spec_ready[i], NULL);
+
+        if (info) {
+            spec_free_deferred(info);
+        }
+    }
+    memset(spec_succ, 0, sizeof(SpecSucc) * SPEC_TAB_SIZE);
+    memset(spec_done, 0, sizeof(uint32_t) * SPEC_TAB_SIZE);
+    memset(spec_known, 0, sizeof(uint32_t) * SPEC_TAB_SIZE);
+}
+
+void tb_spec_flush_end(void)
+{
+    if (spec_inited) {
+        for (int i = 0; i < spec_nhelpers; i++) {
+            qemu_mutex_unlock(&spec_lock[i]);
+        }
+    }
+}
+
+static void spec_report(int64_t now)
+{
+    fprintf(stderr, "[spec] sync=%" PRIu64 " published=%" PRIu64
+            " (%.1f%% of TBs came from the helper) stale=%" PRIu64
+            " | helper translated=%" PRIu64 " scouted=%" PRIu64 " aborted=%" PRIu64
+            " requests=%" PRIu64 " dropped=%" PRIu64 " evicted=%" PRIu64 " flushes=%u parkedMB=%zu"
+            " | miss: unpred=%" PRIu64 " (chain=%" PRIu64 ") pending=%" PRIu64 " lost=%" PRIu64 "\n",
+            spec_n_sync, spec_n_pub,
+            100.0 * spec_n_pub / (spec_n_pub + spec_n_sync + 1), spec_n_stale,
+            spec_n_xlate, spec_n_scout, spec_n_abort, spec_n_req, spec_n_drop,
+            spec_n_evict, tb_ctx.tb_flush_count, spec_bytes_used >> 20,
+            spec_m_unpred, spec_m_chain, spec_m_pending, spec_m_lost);
+}
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
@@ -907,7 +1559,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         int64_t avg = so_tbs ? so_xlate_ns / so_tbs : 50000;
 
         so_start = so_cpu_ns();
-        spec_oracle_nsucc = 0;
+        tcg_spec_nsucc = 0;
         if (spec_tab[h].pc == (uint32_t)pc && spec_tab[h].ready != 0) {
             int64_t lead;
 
@@ -933,6 +1585,26 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 
     phys_pc = get_page_addr_code_hostp(env, pc, &host_pc);
+
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(spec_xlate_on < 0)) {
+        const char *e = getenv("QEMU_SPEC_XLATE");
+
+        spec_xlate_on = e ? atoi(e) : 0;
+        spec_stats_on = getenv("QEMU_SPEC_STATS") != NULL;
+        if (spec_xlate_on > 0) {
+            spec_init(cpu);
+        }
+    }
+    if (spec_xlate_on > 0 && phys_pc != -1 &&
+        (cflags & CF_COUNT_MASK) == 0) {
+        tb = spec_publish(cpu, pc, cs_base, flags, cflags, phys_pc, host_pc);
+        if (tb) {
+            return tb;
+        }
+        tcg_spec_nsucc = 0;
+    }
+#endif
 
     if (phys_pc == -1) {
         /* Generate a one-shot TB with 1 insn in it */
@@ -1161,11 +1833,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         /* the idealised helper had this TB ready at so_my_ready, or the vCPU just made it */
         base = MIN(so_my_ready, now);
         base_sp = MIN(so_my_ready_sp, now);
-        if (spec_oracle_nsucc < ARRAY_SIZE(spec_oracle_succ)) {
-            spec_oracle_succ[spec_oracle_nsucc++] = fall;
+        if (tcg_spec_nsucc < ARRAY_SIZE(tcg_spec_succ)) {
+            tcg_spec_succ[tcg_spec_nsucc++] = fall;
         }
-        for (int i = 0; i < spec_oracle_nsucc; i++) {
-            uint32_t t = spec_oracle_succ[i];
+        for (int i = 0; i < tcg_spec_nsucc; i++) {
+            uint32_t t = tcg_spec_succ[i];
             bool same = (t >> TARGET_PAGE_BITS) == ((uint32_t)pc >> TARGET_PAGE_BITS);
 
             so_add(t, base + avg, same ? base_sp + avg : INT64_MAX);
@@ -1184,6 +1856,41 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         tcg_tb_remove(tb);
         return existing_tb;
     }
+#ifndef CONFIG_USER_ONLY
+    spec_n_sync++;
+    if (unlikely(spec_stats_on)) {
+        spec_last_sync = get_clock();
+    }
+    if (unlikely(spec_xlate_on == 0 && spec_stats_on)) {
+        int64_t now = so_cpu_ns();
+
+        if (now >= spec_next_report) {
+            spec_next_report = now + 10000000000LL;
+            spec_report(now);
+        }
+    }
+    if (spec_xlate_on > 0) {
+        if (tb_page_addr1(tb) == -1 && tcg_spec_nsucc < ARRAY_SIZE(tcg_spec_succ)) {
+            target_ulong succ[ARRAY_SIZE(tcg_spec_succ)];
+            int n = tcg_spec_nsucc;
+
+            for (int i = 0; i < n; i++) {
+                succ[i] = tcg_spec_succ[i];
+            }
+            succ[n++] = pc + tb->size;
+            spec_request(cpu, pc, cs_base, flags, cflags, phys_pc, host_pc,
+                         succ, n);
+        }
+        if (unlikely(spec_stats_on)) {
+            int64_t now = so_cpu_ns();
+
+            if (now >= spec_next_report) {
+                spec_next_report = now + 10000000000LL;
+                spec_report(now);
+            }
+        }
+    }
+#endif
     return tb;
 }
 

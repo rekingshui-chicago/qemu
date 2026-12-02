@@ -79,6 +79,13 @@ static const int tcg_target_call_oarg_regs[1] = {
 #define TCG_REG_GUEST_BASE TCG_REG_X28
 #endif
 
+/*
+ * Speculative translation (accel/tcg/translate-all.c): code generated on a
+ * helper thread is copied to its final place later, so it must not contain
+ * pc-relative references to anything outside the TB.
+ */
+extern __thread bool tcg_spec_mode;
+
 static bool reloc_pc26(tcg_insn_unit *src_rw, const tcg_insn_unit *target)
 {
     const tcg_insn_unit *src_rx = tcg_splitwx_to_rx(src_rw);
@@ -1060,7 +1067,7 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
 
     /* Look for host pointer values within 4G of the PC.  This happens
        often when loading pointers to QEMU's own data structures.  */
-    if (type == TCG_TYPE_I64) {
+    if (type == TCG_TYPE_I64 && !tcg_spec_mode) {
         intptr_t src_rx = (intptr_t)tcg_splitwx_to_rx(s->code_ptr);
         tcg_target_long disp = value - src_rx;
         if (disp == sextract64(disp, 0, 21)) {
@@ -1327,7 +1334,7 @@ static void tcg_out_goto(TCGContext *s, const tcg_insn_unit *target)
 static void tcg_out_goto_long(TCGContext *s, const tcg_insn_unit *target)
 {
     ptrdiff_t offset = tcg_pcrel_diff(s, target) >> 2;
-    if (offset == sextract64(offset, 0, 26)) {
+    if (offset == sextract64(offset, 0, 26) && !tcg_spec_mode) {
         tcg_out_insn(s, 3206, B, offset);
     } else {
         /* Choose X9 as a call-clobbered non-LR temporary. */
@@ -1344,7 +1351,7 @@ static inline void tcg_out_callr(TCGContext *s, TCGReg reg)
 static void tcg_out_call(TCGContext *s, const tcg_insn_unit *target)
 {
     ptrdiff_t offset = tcg_pcrel_diff(s, target) >> 2;
-    if (offset == sextract64(offset, 0, 26)) {
+    if (offset == sextract64(offset, 0, 26) && !tcg_spec_mode) {
         tcg_out_insn(s, 3206, BL, offset);
     } else {
         tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_TMP, (intptr_t)target);
@@ -1910,7 +1917,13 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
         if (a0 == 0) {
             tcg_out_goto_long(s, tcg_code_gen_epilogue);
         } else {
-            tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X0, a0);
+            if (unlikely(tcg_spec_mode)) {
+                /* always in the constant pool, where it can be patched */
+                new_pool_label(s, a0, R_AARCH64_CONDBR19, s->code_ptr, 0);
+                tcg_out_insn(s, 3305, LDR, 0, TCG_REG_X0);
+            } else {
+                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X0, a0);
+            }
             tcg_out_goto_long(s, tb_ret_addr);
         }
         break;
