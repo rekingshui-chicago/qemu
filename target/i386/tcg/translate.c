@@ -77,6 +77,8 @@ static TCGv_i64 cpu_bndu[4];
 
 typedef struct DisasContext {
     DisasContextBase base;
+    bool inline_lookup;      /* may emit the inline jump-cache lookup */
+    uint32_t lookup_cflags;  /* cflags the next TB must have (cpu->tcg_cflags) */
     bool flags_unstable;     /* hflags at TB exit may differ from tb->flags */
 
     target_ulong pc;       /* pc = eip + cs_base */
@@ -2829,6 +2831,136 @@ static void gen_bnd_jmp(DisasContext *s)
    If INHIBIT, set HF_INHIBIT_IRQ_MASK if it isn't already set.
    If RECHECK_TF, emit a rechecking helper for #DB, ignoring the state of
    S->TF.  This is used by the syscall/sysret insns.  */
+/*
+ * Inline TB lookup for indirect transfers ("hot path" for ret, indirect
+ * jmp/call, cross-page direct branches and page-end fall-through).
+ *
+ * tcg_gen_lookup_and_goto_ptr() calls helper_lookup_tb_ptr() for every such
+ * transfer; with ~3-instruction TBs that helper call is a large share of the
+ * execution time.  Emit the jump-cache hit path of tb_lookup() inline instead:
+ *
+ *     pc    = eip + cs_base
+ *     ent   = &cpu->tb_jmp_cache->array[tb_jmp_cache_hash_func(pc)]
+ *     tb    = ent->tb
+ *     if (tb && ent->pc == pc && tb->cs_base == cs_base &&
+ *         tb->flags == (hflags | (eflags & mask)) && tb->cflags == cflags)
+ *         goto tb->tc.ptr;
+ *     else
+ *         goto helper_lookup_tb_ptr(env);      -- unchanged slow path
+ *
+ * These are the same comparisons tb_lookup() makes, against the same cache
+ * entries, so validity is governed by the existing jump-cache invalidation.
+ * tb->trace_vcpu_dstate needs no check here: changing it flushes the jump
+ * cache, and entries are only (re)filled by the helper, which does check it.
+ * The inline path is not emitted when breakpoints exist (inserting one
+ * flushes all TBs), when execution logging/no-chain logging is on, or for
+ * CF_NO_GOTO_PTR; cflags are compared against cpu->tcg_cflags, which is what
+ * curr_cflags() returns outside of those modes.
+ *
+ * QEMU_INLINE_LOOKUP=0 disables it, =2 verifies every inline hit against the
+ * real lookup, QEMU_INLINE_LOOKUP_STATS=1 counts hits and misses.
+ */
+#include "../../../accel/tcg/tb-jmp-cache.h"
+#include "../../../accel/tcg/tb-hash.h"
+
+static int inline_lookup_mode = -1;
+static bool inline_lookup_stats;
+
+static void gen_lookup_and_goto_ptr_inline(DisasContext *s)
+{
+    TCGLabel *slow;
+    TCGv pc, epc, t;
+    TCGv_ptr tb, ent, tp;
+    TCGv_i32 a, b;
+
+    if (!s->inline_lookup || (tcg_ctx->tb_cflags & CF_NO_GOTO_PTR)) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    slow = gen_new_label();
+    pc = tcg_temp_local_new();
+    epc = tcg_temp_local_new();
+    tb = tcg_temp_local_new_ptr();
+    t = tcg_temp_new();
+    ent = tcg_temp_new_ptr();
+    tp = tcg_temp_new_ptr();
+    a = tcg_temp_new_i32();
+    b = tcg_temp_new_i32();
+
+    /* pc = eip + cs_base */
+    tcg_gen_add_tl(pc, cpu_eip, cpu_seg_base[R_CS]);
+
+    /* hash = tb_jmp_cache_hash_func(pc) */
+    tcg_gen_shri_tl(t, pc, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+    tcg_gen_xor_tl(t, t, pc);                           /* tmp */
+    tcg_gen_trunc_tl_i32(a, t);
+    tcg_gen_shri_i32(b, a, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+    tcg_gen_andi_i32(b, b, TB_JMP_PAGE_MASK);
+    tcg_gen_andi_i32(a, a, TB_JMP_ADDR_MASK);
+    tcg_gen_or_i32(a, a, b);
+
+    /* ent = &jc->array[hash] */
+    QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+    tcg_gen_shli_i32(a, a, 4);
+    tcg_gen_ext_i32_ptr(ent, a);
+    tcg_gen_ld_ptr(tp, cpu_env,
+                   offsetof(ArchCPU, parent_obj.tb_jmp_cache) -
+                   offsetof(ArchCPU, env));
+    tcg_gen_add_ptr(ent, ent, tp);
+
+    /*
+     * tb = ent->tb; must be non-NULL and for this pc.  A branch ends the
+     * basic block, so everything used after one lives in a local temp.
+     */
+    tcg_gen_ld_ptr(tb, ent, offsetof(CPUJumpCache, array[0].tb));
+    tcg_gen_ld_tl(epc, ent, offsetof(CPUJumpCache, array[0].pc));
+    tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, slow);
+    tcg_gen_brcond_tl(TCG_COND_NE, epc, pc, slow);
+
+    /* tb->cs_base == cs_base */
+    t = tcg_temp_new();
+    tcg_gen_ld_tl(t, tb, offsetof(TranslationBlock, cs_base));
+    tcg_gen_brcond_tl(TCG_COND_NE, t, cpu_seg_base[R_CS], slow);
+
+    /* tb->flags == hflags | (eflags & (IOPL | TF | RF | VM | AC)) */
+    a = tcg_temp_new_i32();
+    b = tcg_temp_new_i32();
+    t = tcg_temp_new();
+    tcg_gen_ld_i32(a, cpu_env, offsetof(CPUX86State, hflags));
+    tcg_gen_ld_tl(t, cpu_env, offsetof(CPUX86State, eflags));
+    tcg_gen_trunc_tl_i32(b, t);
+    tcg_gen_andi_i32(b, b, IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK);
+    tcg_gen_or_i32(a, a, b);
+    tcg_gen_ld_i32(b, tb, offsetof(TranslationBlock, flags));
+    tcg_gen_brcond_i32(TCG_COND_NE, a, b, slow);
+
+    /* tb->cflags == cpu->tcg_cflags */
+    a = tcg_temp_new_i32();
+    tcg_gen_ld_i32(a, tb, offsetof(TranslationBlock, cflags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, a, s->lookup_cflags, slow);
+
+    /* hit */
+    tp = tcg_temp_new_ptr();
+    tcg_gen_ld_ptr(tp, tb, offsetof(TranslationBlock, tc.ptr));
+    if (unlikely(inline_lookup_mode == 2 || inline_lookup_stats)) {
+        gen_helper_lookup_tb_ptr_check(tp, cpu_env, tp);
+    }
+    tcg_gen_op1i(INDEX_op_goto_ptr, tcgv_ptr_arg(tp));
+
+    gen_set_label(slow);
+    tp = tcg_temp_new_ptr();
+    if (unlikely(inline_lookup_stats)) {
+        gen_helper_lookup_tb_ptr_miss(cpu_env);
+    }
+    gen_helper_lookup_tb_ptr(tp, cpu_env);
+    tcg_gen_op1i(INDEX_op_goto_ptr, tcgv_ptr_arg(tp));
+
+    tcg_temp_free(pc);
+    tcg_temp_free(epc);
+    tcg_temp_free_ptr(tb);
+}
+
 static void
 do_gen_eob_worker(DisasContext *s, bool inhibit, bool recheck_tf, bool jr)
 {
@@ -2856,7 +2988,7 @@ do_gen_eob_worker(DisasContext *s, bool inhibit, bool recheck_tf, bool jr)
     } else if (jr &&
                /* give irqs a chance to happen */
                !inhibit_reset) {
-        tcg_gen_lookup_and_goto_ptr();
+        gen_lookup_and_goto_ptr_inline(s);
     } else {
         tcg_gen_exit_tb(NULL, 0);
     }
@@ -6955,6 +7087,16 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     int iopl = (flags >> IOPL_SHIFT) & 3;
 
     dc->flags_unstable = false;
+    if (unlikely(inline_lookup_mode < 0)) {
+        const char *e = getenv("QEMU_INLINE_LOOKUP");
+        inline_lookup_mode = e ? atoi(e) : 1;
+        inline_lookup_stats = getenv("QEMU_INLINE_LOOKUP_STATS") != NULL;
+    }
+    dc->lookup_cflags = cpu->tcg_cflags;
+    dc->inline_lookup = inline_lookup_mode &&
+        QTAILQ_EMPTY(&cpu->breakpoints) &&
+        !cpu->singlestep_enabled &&
+        !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC | CPU_LOG_TB_NOCHAIN);
     dc->cs_base = dc->base.tb->cs_base;
     dc->pc_save = dc->base.pc_next;
     dc->flags = flags;

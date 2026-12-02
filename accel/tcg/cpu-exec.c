@@ -412,6 +412,52 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     return tb->tc.ptr;
 }
 
+/*
+ * Verification / statistics for the inline lookup emitted by the i386
+ * translator (QEMU_INLINE_LOOKUP=2, QEMU_INLINE_LOOKUP_STATS=1).  Called on
+ * an inline hit with the host pointer the inline code is about to jump to.
+ */
+static uint64_t il_hits, il_misses, il_mismatch, il_next = 1 << 24;
+
+static void il_report(void)
+{
+    if (il_hits + il_misses >= il_next) {
+        il_next = il_hits + il_misses + (1 << 24);
+        fprintf(stderr, "[inline-lookup] hits=%" PRIu64 " misses=%" PRIu64
+                " (%.1f%% inline) mismatch=%" PRIu64 "\n", il_hits, il_misses,
+                100.0 * il_hits / (il_hits + il_misses), il_mismatch);
+    }
+}
+
+void *HELPER(lookup_tb_ptr_check)(CPUArchState *env, void *inline_ptr)
+{
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *tb;
+    target_ulong cs_base, pc;
+    uint32_t flags;
+
+    il_hits++;
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    tb = tb_lookup(cpu, pc, cs_base, flags, curr_cflags(cpu));
+    if (tb == NULL || tb->tc.ptr != inline_ptr) {
+        if (il_mismatch++ < 20) {
+            fprintf(stderr, "[inline-lookup] MISMATCH pc=" TARGET_FMT_lx
+                    " cs_base=" TARGET_FMT_lx " flags=%08x inline=%p real=%p\n",
+                    pc, cs_base, flags, inline_ptr, tb ? tb->tc.ptr : NULL);
+        }
+        il_report();
+        return tb ? (void *)tb->tc.ptr : (void *)tcg_code_gen_epilogue;
+    }
+    il_report();
+    return inline_ptr;
+}
+
+void HELPER(lookup_tb_ptr_miss)(CPUArchState *env)
+{
+    il_misses++;
+    il_report();
+}
+
 /* Execute a TB, and fix up the CPU state afterwards if necessary */
 /*
  * Disable CFI checks.
