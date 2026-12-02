@@ -232,6 +232,11 @@ STUB_HELPER(wrmsr, TCGv_env env)
 static void gen_eob(DisasContext *s);
 static void gen_jr(DisasContext *s);
 static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num);
+
+/* accel/tcg/translate-all.c: speculation oracle (measurement only) */
+extern int spec_oracle_on;
+extern target_ulong spec_oracle_succ[8];
+extern int spec_oracle_nsucc;
 static void gen_jmp_rel_csize(DisasContext *s, int diff, int tb_num);
 static void gen_op(DisasContext *s1, int op, MemOp ot, int d);
 static void gen_exception_gpf(DisasContext *s);
@@ -2896,6 +2901,12 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
     target_ulong mask = -1;
     target_ulong new_pc = s->pc + diff;
     target_ulong new_eip = new_pc - s->cs_base;
+
+    /* measurement only: remember statically known successors (QEMU_SPEC_ORACLE) */
+    if (unlikely(spec_oracle_on > 0) &&
+        spec_oracle_nsucc < ARRAY_SIZE(spec_oracle_succ) - 1) {
+        spec_oracle_succ[spec_oracle_nsucc++] = new_pc;
+    }
 
     /* In 64-bit mode, operand size is fixed at 64 bits. */
     if (!CODE64(s)) {

@@ -746,6 +746,11 @@ void page_collection_unlock(struct page_collection *set)
  * Isolate the portion of code gen which can setjmp/longjmp.
  * Return the size of the generated code, or negative on error.
  */
+/* speculation oracle / phase timers (measurement only), defined below */
+extern int spec_oracle_on;
+static int64_t so_fe_ns, so_be_ns, so_link_ns, so_mark;
+static inline int64_t so_cpu_ns(void);
+
 static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
                            target_ulong pc, void *host_pc,
                            int *max_insns, int64_t *ti)
@@ -757,11 +762,23 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
 
     tcg_func_start(tcg_ctx);
 
+    if (unlikely(spec_oracle_on > 0)) {
+        so_mark = so_cpu_ns();
+    }
     tcg_ctx->cpu = env_cpu(env);
     gen_intermediate_code(env_cpu(env), tb, *max_insns, pc, host_pc);
     assert(tb->size != 0);
     tcg_ctx->cpu = NULL;
     *max_insns = tb->icount;
+    if (unlikely(spec_oracle_on > 0)) {
+        int64_t n = so_cpu_ns();
+        int r;
+
+        so_fe_ns += n - so_mark;
+        r = tcg_gen_code(tcg_ctx, tb, pc);
+        so_be_ns += so_cpu_ns() - n;
+        return r;
+    }
 
 #ifdef CONFIG_PROFILER
     qatomic_set(&tcg_ctx->prof.tb_count, tcg_ctx->prof.tb_count + 1);
@@ -771,6 +788,89 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
 #endif
 
     return tcg_gen_code(tcg_ctx, tb, pc);
+}
+
+
+/*
+ * Speculation oracle -- measurement only, enabled with QEMU_SPEC_ORACLE=1.
+ *
+ * Answers "how much could a background translation thread help?" without
+ * building one.  Every translated TB registers its statically known
+ * successors (direct jump/branch targets recorded by the front end, plus the
+ * fall-through address).  An idealised helper with unlimited capacity is
+ * modelled: a successor becomes "ready" one average translation time after
+ * its predecessor was ready (or was translated by the vCPU), recursively.
+ * When the vCPU later needs a TB, it is a hit if the model had it ready by
+ * then.  A second chain only follows same-page edges, which is what a helper
+ * could do without touching the vCPU's TLB.  Translation time is measured
+ * with the thread CPU clock, so its share of vCPU time is exact.
+ */
+int spec_oracle_on = -1;
+target_ulong spec_oracle_succ[8];
+int spec_oracle_nsucc;
+
+#define SPEC_ORACLE_BITS 20
+static struct {
+    uint32_t pc;
+    int64_t ready;      /* any edge */
+    int64_t ready_sp;   /* same-page edges only */
+} *spec_tab;
+static int64_t so_t0, so_xlate_ns, so_next_report;
+static uint64_t so_tbs, so_hit, so_hit_sp, so_pred_late, so_pred_late_sp, so_unpred;
+static uint64_t so_lead_hist[5];    /* predicted lead: <1x, <4x, <16x, <64x, >=64x avg translate time */
+
+static inline int64_t so_cpu_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static inline unsigned so_hash(uint32_t pc)
+{
+    return (pc * 2654435761u) >> (32 - SPEC_ORACLE_BITS);
+}
+
+static void so_add(uint32_t pc, int64_t ready, int64_t ready_sp)
+{
+    unsigned h = so_hash(pc);
+
+    if (spec_tab[h].pc != pc) {
+        spec_tab[h].pc = pc;
+        spec_tab[h].ready = ready;
+        spec_tab[h].ready_sp = ready_sp;
+    } else {
+        if (ready < spec_tab[h].ready) {
+            spec_tab[h].ready = ready;
+        }
+        if (ready_sp < spec_tab[h].ready_sp) {
+            spec_tab[h].ready_sp = ready_sp;
+        }
+    }
+}
+
+static void so_report(int64_t now)
+{
+    double avg_us = so_tbs ? so_xlate_ns / 1e3 / so_tbs : 0;
+
+    fprintf(stderr, "[oracle] tbs=%" PRIu64 " vcpu=%.1fs translate=%.2fs (%.1f%%) avg=%.0fus | "
+            "ideal-helper hit: any-edge %.1f%%, same-page %.1f%% | "
+            "predicted-but-late %.1f%% (same-page %.1f%%) unpredicted %.1f%% | "
+            "lead/avg <1x %.0f%% <4x %.0f%% <16x %.0f%% <64x %.0f%% >=64x %.0f%%\n",
+            so_tbs, (now - so_t0) / 1e9, so_xlate_ns / 1e9,
+            100.0 * so_xlate_ns / (now - so_t0 + 1), avg_us,
+            100.0 * so_hit / so_tbs, 100.0 * so_hit_sp / so_tbs,
+            100.0 * so_pred_late / so_tbs, 100.0 * so_pred_late_sp / so_tbs,
+            100.0 * so_unpred / so_tbs,
+            100.0 * so_lead_hist[0] / so_tbs, 100.0 * so_lead_hist[1] / so_tbs,
+            100.0 * so_lead_hist[2] / so_tbs, 100.0 * so_lead_hist[3] / so_tbs,
+            100.0 * so_lead_hist[4] / so_tbs);
+    fprintf(stderr, "[xlate-phases] frontend %.1f%% backend %.1f%% link %.1f%% other %.1f%% "
+            "(per TB: fe %.1fus be %.1fus link %.1fus)\n",
+            100.0 * so_fe_ns / so_xlate_ns, 100.0 * so_be_ns / so_xlate_ns,
+            100.0 * so_link_ns / so_xlate_ns,
+            100.0 * (so_xlate_ns - so_fe_ns - so_be_ns - so_link_ns) / so_xlate_ns,
+            so_fe_ns / 1e3 / so_tbs, so_be_ns / 1e3 / so_tbs, so_link_ns / 1e3 / so_tbs);
 }
 
 /* Called with mmap_lock held for user mode emulation.  */
@@ -789,8 +889,48 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     int64_t ti;
     void *host_pc;
 
+    int64_t so_start = 0, so_my_ready = INT64_MAX, so_my_ready_sp = INT64_MAX;
+
     assert_memory_lock();
     qemu_thread_jit_write();
+
+    if (unlikely(spec_oracle_on < 0)) {
+        spec_oracle_on = getenv("QEMU_SPEC_ORACLE") != NULL;
+        if (spec_oracle_on) {
+            spec_tab = g_malloc0(sizeof(*spec_tab) << SPEC_ORACLE_BITS);
+            so_t0 = so_cpu_ns();
+            so_next_report = so_t0 + 10000000000LL;
+        }
+    }
+    if (unlikely(spec_oracle_on > 0)) {
+        unsigned h = so_hash(pc);
+        int64_t avg = so_tbs ? so_xlate_ns / so_tbs : 50000;
+
+        so_start = so_cpu_ns();
+        spec_oracle_nsucc = 0;
+        if (spec_tab[h].pc == (uint32_t)pc && spec_tab[h].ready != 0) {
+            int64_t lead;
+
+            so_my_ready = spec_tab[h].ready;
+            so_my_ready_sp = spec_tab[h].ready_sp;
+            if (so_my_ready <= so_start) {
+                so_hit++;
+            } else {
+                so_pred_late++;
+            }
+            if (so_my_ready_sp <= so_start) {
+                so_hit_sp++;
+            } else if (so_my_ready_sp != INT64_MAX) {
+                so_pred_late_sp++;
+            }
+            /* how early was it first predictable (ready - avg = time of prediction) */
+            lead = so_start - (so_my_ready - avg);
+            so_lead_hist[lead < avg ? 0 : lead < 4 * avg ? 1 : lead < 16 * avg ? 2 :
+                         lead < 64 * avg ? 3 : 4]++;
+        } else {
+            so_unpred++;
+        }
+    }
 
     phys_pc = get_page_addr_code_hostp(env, pc, &host_pc);
 
@@ -1004,7 +1144,37 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
      * No explicit memory barrier is required -- tb_link_page() makes the
      * TB visible in a consistent state.
      */
+    if (unlikely(spec_oracle_on > 0)) {
+        so_mark = so_cpu_ns();
+    }
     existing_tb = tb_link_page(tb, tb_page_addr0(tb), tb_page_addr1(tb));
+    if (unlikely(spec_oracle_on > 0)) {
+        int64_t now = so_cpu_ns();
+
+        so_link_ns += now - so_mark;
+        int64_t avg, base, base_sp;
+        uint32_t fall = pc + tb->size;
+
+        so_xlate_ns += now - so_start;
+        so_tbs++;
+        avg = so_xlate_ns / so_tbs;
+        /* the idealised helper had this TB ready at so_my_ready, or the vCPU just made it */
+        base = MIN(so_my_ready, now);
+        base_sp = MIN(so_my_ready_sp, now);
+        if (spec_oracle_nsucc < ARRAY_SIZE(spec_oracle_succ)) {
+            spec_oracle_succ[spec_oracle_nsucc++] = fall;
+        }
+        for (int i = 0; i < spec_oracle_nsucc; i++) {
+            uint32_t t = spec_oracle_succ[i];
+            bool same = (t >> TARGET_PAGE_BITS) == ((uint32_t)pc >> TARGET_PAGE_BITS);
+
+            so_add(t, base + avg, same ? base_sp + avg : INT64_MAX);
+        }
+        if (now >= so_next_report) {
+            so_next_report = now + 10000000000LL;
+            so_report(now);
+        }
+    }
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
         uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
