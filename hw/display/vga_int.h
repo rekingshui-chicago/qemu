@@ -60,6 +60,9 @@ typedef struct VGACommonState {
     MemoryRegion *legacy_address_space;
     uint8_t *vram_ptr;
     MemoryRegion vram;
+    int vram_fd;                    /* memfd backing vram, or -1 */
+    /* called before a graphic update reads the vram dirty bitmap */
+    void (*sync_dirty)(struct VGACommonState *s);
     uint32_t vram_size;
     uint32_t vram_size_mb; /* property */
     uint32_t vbe_size;

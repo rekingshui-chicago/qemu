@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/memfd.h"
 #include "qemu/units.h"
 #include "sysemu/reset.h"
 #include "qapi/error.h"
@@ -1642,6 +1643,9 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
     }
     vga_draw_line = vga_draw_line_table[v];
 
+    if (s->sync_dirty) {
+        s->sync_dirty(s);
+    }
     if (!is_buffer_shared(surface) && s->cursor_invalidate) {
         s->cursor_invalidate(s);
     }
@@ -2221,8 +2225,25 @@ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
         return false;
     }
 
-    memory_region_init_ram_nomigrate(&s->vram, obj, "vga.vram", s->vram_size,
-                                     &local_err);
+    /*
+     * Back the video memory with a memfd where possible, so that a device
+     * can map windows onto it with mmap() instead of memory API aliases
+     * (see the Cirrus bank switching code).
+     */
+    s->vram_fd = -1;
+#ifdef CONFIG_LINUX
+    s->vram_fd = qemu_memfd_create("vga.vram", s->vram_size, false, 0, 0,
+                                   NULL);
+    if (s->vram_fd >= 0) {
+        memory_region_init_ram_from_fd(&s->vram, obj, "vga.vram",
+                                       s->vram_size, RAM_SHARED, s->vram_fd,
+                                       0, &local_err);
+    } else
+#endif
+    {
+        memory_region_init_ram_nomigrate(&s->vram, obj, "vga.vram",
+                                         s->vram_size, &local_err);
+    }
     if (local_err) {
         error_propagate(errp, local_err);
         return false;

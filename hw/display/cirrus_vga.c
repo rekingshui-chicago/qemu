@@ -2434,6 +2434,57 @@ static const MemoryRegionOps cirrus_linear_bitblt_io_ops = {
     },
 };
 
+/*
+ * Bank windows without memory API aliases.
+ *
+ * Changing an alias offset rebuilds the memory topology of the whole
+ * machine and flushes the TLB: the better part of a millisecond per bank
+ * switch.  Win9x drives the Cirrus through its banked window (VFLATD), so
+ * it switches banks for every 32K of video memory it touches and all
+ * drawing crawled.
+ *
+ * When the video memory is backed by a memfd, the two bank regions are
+ * plain RAM regions backed by a 64K mmap() window onto that memfd, and a
+ * bank switch is one mmap(MAP_FIXED) that points half of the window at
+ * another part of the video memory.  Guest-physical to host-virtual
+ * mappings do not change, so no topology update and no TLB flush.
+ *
+ * Writes through the window are logged against the window's own RAM
+ * block; cirrus_bank_sync_dirty() transfers them to the vram region that
+ * the display code looks at.
+ */
+static void cirrus_bank_sync_dirty(CirrusVGAState *s, unsigned bank,
+                                   bool force)
+{
+    MemoryRegion *mr = &s->cirrus_bank[bank];
+    uint32_t base = s->bank_map_base[bank];
+
+    if (!force) {
+        DirtyBitmapSnapshot *snap;
+
+        if (!memory_region_is_mapped(mr) || !mr->enabled) {
+            return;
+        }
+        snap = memory_region_snapshot_and_clear_dirty(mr, 0, 0x8000,
+                                                      DIRTY_MEMORY_VGA);
+        force = memory_region_snapshot_get_dirty(mr, snap, 0, 0x8000);
+        g_free(snap);
+    }
+    if (force && base + 0x8000 <= s->vga.vram_size) {
+        memory_region_set_dirty(&s->vga.vram, base, 0x8000);
+    }
+}
+
+static void cirrus_sync_dirty(VGACommonState *s1)
+{
+    CirrusVGAState *s = container_of(s1, CirrusVGAState, vga);
+
+    if (s->bank_win) {
+        cirrus_bank_sync_dirty(s, 0, false);
+        cirrus_bank_sync_dirty(s, 1, false);
+    }
+}
+
 static void map_linear_vram_bank(CirrusVGAState *s, unsigned bank)
 {
     MemoryRegion *mr = &s->cirrus_bank[bank];
@@ -2442,6 +2493,28 @@ static void map_linear_vram_bank(CirrusVGAState *s, unsigned bank)
         && !((s->vga.gr[0x0B] & 0x14) == 0x14)
         && !(s->vga.gr[0x0B] & 0x02);
 
+    if (s->bank_win) {
+        uint32_t base = s->cirrus_bank_base[bank];
+
+        if (s->cirrus_bank_limit[bank] < 0x8000 ||
+            (base & (qemu_real_host_page_size() - 1)) ||
+            base + 0x8000 > s->vga.vram_size) {
+            enabled = false;                /* partial bank: use the I/O path */
+        }
+        if (enabled && base != s->bank_map_base[bank]) {
+            /* whatever was written through the old mapping needs a redraw */
+            cirrus_bank_sync_dirty(s, bank, true);
+            if (mmap(s->bank_win + bank * 0x8000, 0x8000,
+                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                     s->vga.vram_fd, base) == MAP_FAILED) {
+                enabled = false;
+            } else {
+                s->bank_map_base[bank] = base;
+            }
+        }
+        memory_region_set_enabled(mr, enabled);
+        return;
+    }
     memory_region_set_enabled(mr, enabled);
     memory_region_set_alias_offset(mr, s->cirrus_bank_base[bank]);
 }
@@ -2887,8 +2960,23 @@ void cirrus_init_common(CirrusVGAState *s, Object *owner,
     for (i = 0; i < 2; ++i) {
         static const char *names[] = { "vga.bank0", "vga.bank1" };
         MemoryRegion *bank = &s->cirrus_bank[i];
-        memory_region_init_alias(bank, owner, names[i], &s->vga.vram,
-                                 0, 0x8000);
+        if (i == 0 && s->vga.vram_fd >= 0) {
+            s->bank_win = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, s->vga.vram_fd, 0);
+            if (s->bank_win == MAP_FAILED) {
+                s->bank_win = NULL;
+            }
+        }
+        if (s->bank_win) {
+            memory_region_init_ram_ptr(bank, owner, names[i], 0x8000,
+                                       s->bank_win + i * 0x8000);
+            memory_region_set_log(bank, true, DIRTY_MEMORY_VGA);
+            s->bank_map_base[i] = i * 0x8000;
+            s->vga.sync_dirty = cirrus_sync_dirty;
+        } else {
+            memory_region_init_alias(bank, owner, names[i], &s->vga.vram,
+                                     0, 0x8000);
+        }
         memory_region_set_enabled(bank, false);
         memory_region_add_subregion_overlap(&s->low_mem_container, i * 0x8000,
                                             bank, 1);

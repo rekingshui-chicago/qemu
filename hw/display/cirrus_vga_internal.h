@@ -58,6 +58,8 @@ typedef struct CirrusVGAState {
     MemoryRegion low_mem_container; /* container for 0xa0000-0xc0000 */
     MemoryRegion low_mem;           /* always mapped, overridden by: */
     MemoryRegion cirrus_bank[2];    /*   aliases at 0xa0000-0xb0000  */
+    uint8_t *bank_win;              /* mmap window onto the vram memfd */
+    uint32_t bank_map_base[2];      /* vram offset each half shows */
     uint32_t cirrus_addr_mask;
     uint32_t linear_mmio_mask;
     uint8_t cirrus_shadow_gr0;
