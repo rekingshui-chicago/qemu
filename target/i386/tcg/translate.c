@@ -5097,6 +5097,16 @@ static bool disas_insn(DisasContext *s, CPUState *cpu)
             s->base.is_jmp = DISAS_TOO_MANY;
         }
         if (prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) {
+#ifndef CONFIG_USER_ONLY
+            if (!(tb_cflags(s->base.tb) & CF_USE_ICOUNT) &&
+                !(s->flags & HF_IOBPT_MASK)) {
+                /* bulk transfer; whatever is left runs through the loop */
+                gen_update_cc_op(s);
+                gen_helper_rep_ins_fast(cpu_env, s->tmp2_i32,
+                                        tcg_constant_i32(ot),
+                                        tcg_constant_i32(s->aflag));
+            }
+#endif
             gen_repz_ins(s, ot);
         } else {
             gen_ins(s, ot);
@@ -5115,6 +5125,17 @@ static bool disas_insn(DisasContext *s, CPUState *cpu)
             s->base.is_jmp = DISAS_TOO_MANY;
         }
         if (prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) {
+#ifndef CONFIG_USER_ONLY
+            if (!(tb_cflags(s->base.tb) & CF_USE_ICOUNT) &&
+                !(s->flags & HF_IOBPT_MASK)) {
+                gen_update_cc_op(s);
+                gen_helper_rep_outs_fast(cpu_env, s->tmp2_i32,
+                                         tcg_constant_i32(ot),
+                                         tcg_constant_i32(s->aflag),
+                                         tcg_constant_i32(s->override >= 0 ?
+                                                          s->override : R_DS));
+            }
+#endif
             gen_repz_outs(s, ot);
         } else {
             gen_outs(s, ot);

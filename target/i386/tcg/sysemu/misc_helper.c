@@ -50,6 +50,132 @@ target_ulong helper_inw(CPUX86State *env, uint32_t port)
                               cpu_get_mem_attrs(env), NULL);
 }
 
+/*
+ * Bulk REP INS / REP OUTS.
+ *
+ * The translator runs one iteration of a string I/O instruction per TB
+ * execution, and every port access walks the I/O address space and takes
+ * the big QEMU lock.  A PIO disk or CD-ROM transfer does that for each
+ * 16-bit word.  Here the port is resolved and the lock taken once for up
+ * to REP_IO_MAX iterations; ECX and the index register are kept current,
+ * so a fault or leftover iterations simply continue in the generic code
+ * that follows the helper call.
+ */
+#define REP_IO_MAX 2048
+
+void helper_rep_ins_fast(CPUX86State *env, uint32_t port, uint32_t ot,
+                         uint32_t aflag)
+{
+    target_ulong mask = aflag == MO_16 ? 0xffff : (target_ulong)-1;
+    target_ulong count = env->regs[R_ECX] & mask;
+    MemTxAttrs attrs = cpu_get_mem_attrs(env);
+    unsigned size = 1 << ot;
+    uintptr_t ra = GETPC();
+    hwaddr xlat, l = size;
+    MemoryRegion *mr;
+    bool locked;
+
+    if (env->df != 1 || count < 2) {
+        return;
+    }
+    count = MIN(count, REP_IO_MAX);
+    /* the vCPU thread runs inside an RCU read-side critical section */
+    mr = address_space_translate(&address_space_io, port, &xlat, &l, false,
+                                 attrs);
+    if (l < size) {
+        return;
+    }
+    locked = !qemu_mutex_iothread_locked();
+    if (locked) {
+        qemu_mutex_lock_iothread();
+    }
+    while (count--) {
+        target_ulong edi = env->regs[R_EDI];
+        target_ulong addr = env->segs[R_ES].base + (edi & mask);
+        uint64_t val = 0;
+
+        /* dummy write first, to be restartable in case of a page fault */
+        switch (ot) {
+        case MO_8:
+            cpu_stb_data_ra(env, addr, 0, ra);
+            memory_region_dispatch_read(mr, xlat, &val, MO_8, attrs);
+            cpu_stb_data_ra(env, addr, val, ra);
+            break;
+        case MO_16:
+            cpu_stw_data_ra(env, addr, 0, ra);
+            memory_region_dispatch_read(mr, xlat, &val, MO_LEUW, attrs);
+            cpu_stw_data_ra(env, addr, val, ra);
+            break;
+        default:
+            cpu_stl_data_ra(env, addr, 0, ra);
+            memory_region_dispatch_read(mr, xlat, &val, MO_LEUL, attrs);
+            cpu_stl_data_ra(env, addr, val, ra);
+            break;
+        }
+        env->regs[R_EDI] = (edi & ~mask) | ((edi + size) & mask);
+        env->regs[R_ECX] = (env->regs[R_ECX] & ~mask) |
+                           ((env->regs[R_ECX] - 1) & mask);
+    }
+    if (locked) {
+        qemu_mutex_unlock_iothread();
+    }
+}
+
+void helper_rep_outs_fast(CPUX86State *env, uint32_t port, uint32_t ot,
+                          uint32_t aflag, uint32_t seg)
+{
+    target_ulong mask = aflag == MO_16 ? 0xffff : (target_ulong)-1;
+    target_ulong count = env->regs[R_ECX] & mask;
+    MemTxAttrs attrs = cpu_get_mem_attrs(env);
+    unsigned size = 1 << ot;
+    uintptr_t ra = GETPC();
+    hwaddr xlat, l = size;
+    MemoryRegion *mr;
+    bool locked;
+
+    if (env->df != 1 || count < 2) {
+        return;
+    }
+    count = MIN(count, REP_IO_MAX);
+    mr = address_space_translate(&address_space_io, port, &xlat, &l, true,
+                                 attrs);
+    if (l < size) {
+        return;
+    }
+    locked = !qemu_mutex_iothread_locked();
+    if (locked) {
+        qemu_mutex_lock_iothread();
+    }
+    while (count--) {
+        target_ulong esi = env->regs[R_ESI];
+        target_ulong addr = env->segs[seg].base + (esi & mask);
+
+        switch (ot) {
+        case MO_8:
+            memory_region_dispatch_write(mr, xlat,
+                                         cpu_ldub_data_ra(env, addr, ra),
+                                         MO_8, attrs);
+            break;
+        case MO_16:
+            memory_region_dispatch_write(mr, xlat,
+                                         cpu_lduw_data_ra(env, addr, ra),
+                                         MO_LEUW, attrs);
+            break;
+        default:
+            memory_region_dispatch_write(mr, xlat,
+                                         cpu_ldl_data_ra(env, addr, ra),
+                                         MO_LEUL, attrs);
+            break;
+        }
+        env->regs[R_ESI] = (esi & ~mask) | ((esi + size) & mask);
+        env->regs[R_ECX] = (env->regs[R_ECX] & ~mask) |
+                           ((env->regs[R_ECX] - 1) & mask);
+    }
+    if (locked) {
+        qemu_mutex_unlock_iothread();
+    }
+}
+
 void helper_outl(CPUX86State *env, uint32_t port, uint32_t data)
 {
     address_space_stl(&address_space_io, port, data,
