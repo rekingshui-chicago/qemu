@@ -760,6 +760,31 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
     if (unlikely(qatomic_read(&cpu->interrupt_request))) {
         int interrupt_request;
+
+#if defined(TARGET_I386) && !defined(CONFIG_USER_ONLY)
+        /*
+         * A pending but masked interrupt (IF clear, or the interrupt shadow)
+         * keeps interrupt_request non-zero, and Windows 9x runs with IF clear
+         * a lot.  Everything in the locked section below is a no-op unless
+         * one of the DEBUG/HALT/INIT/EXITTB bits is set or
+         * x86_cpu_pending_interrupt() finds something deliverable (that is
+         * exactly the test x86_cpu_exec_interrupt() starts with), so do not
+         * take the BQL just to find out that nothing can be delivered.
+         * icount_decr.u16.high was cleared above with a full barrier before
+         * interrupt_request is read, so an interrupt raised concurrently
+         * still forces an exit from the next TB and is seen here again; and
+         * the instructions that can unmask it (STI, POPF, IRET, the end of
+         * the interrupt shadow) end their TB and come back to this loop.
+         */
+        interrupt_request = qatomic_read(&cpu->interrupt_request);
+        if (replay_mode == REPLAY_MODE_NONE &&
+            !cpu->singlestep_enabled &&
+            !(interrupt_request & (CPU_INTERRUPT_DEBUG | CPU_INTERRUPT_HALT |
+                                   CPU_INTERRUPT_INIT | CPU_INTERRUPT_EXITTB)) &&
+            !x86_cpu_pending_interrupt(cpu, interrupt_request)) {
+            goto skip_interrupt;
+        }
+#endif
         qemu_mutex_lock_iothread();
         interrupt_request = cpu->interrupt_request;
         if (unlikely(cpu->singlestep_enabled & SSTEP_NOIRQ)) {
@@ -842,6 +867,9 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
         /* If we exit via cpu_loop_exit/longjmp it is reset in cpu_exec */
         qemu_mutex_unlock_iothread();
     }
+#if defined(TARGET_I386) && !defined(CONFIG_USER_ONLY)
+ skip_interrupt:
+#endif
 
     /* Finally, check if we need to exit to the main loop.  */
     if (unlikely(qatomic_read(&cpu->exit_request))
