@@ -1508,10 +1508,18 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 
     if (!cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        struct page_collection *pages
-            = page_collection_lock(ram_addr, ram_addr + size);
-        tb_invalidate_phys_page_fast(pages, ram_addr, size, retaddr);
-        page_collection_unlock(pages);
+        /*
+         * Single-threaded TCG: skip the page_collection lock/unlock (GTree
+         * allocation + locking the pages of every TB on this page) when the
+         * write does not overlap any translated code.
+         */
+        if ((cpu->tcg_cflags & CF_PARALLEL) ||
+            !tb_page_write_misses_code(ram_addr, size)) {
+            struct page_collection *pages
+                = page_collection_lock(ram_addr, ram_addr + size);
+            tb_invalidate_phys_page_fast(pages, ram_addr, size, retaddr);
+            page_collection_unlock(pages);
+        }
     }
 
     /*

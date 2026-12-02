@@ -57,6 +57,7 @@ extern int v_l2_levels;
 extern void *l1_map[V_L1_MAX_SIZE];
 
 PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc);
+bool tb_page_write_misses_code(tb_page_addr_t start, int len);
 
 static inline PageDesc *page_find(tb_page_addr_t index)
 {

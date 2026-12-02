@@ -626,6 +626,46 @@ void tb_invalidate_phys_range(tb_page_addr_t start, tb_page_addr_t end)
 
 #ifdef CONFIG_SOFTMMU
 /*
+ * Single-threaded TCG fast path: return true if a write to [start, start+len)
+ * cannot touch any translated code, i.e. no TB on the page overlaps it, so
+ * there is nothing to invalidate and the caller may skip
+ * page_collection_lock().  Windows 9x/DOS keep code and data on the same
+ * page, so this is the common case for writes to "code" pages.
+ * Only valid when no other vCPU thread can change the TB lists; the caller
+ * must check !(cpu->tcg_cflags & CF_PARALLEL).
+ */
+bool tb_page_write_misses_code(tb_page_addr_t start, int len)
+{
+    PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
+    tb_page_addr_t end = start + len, tb_start, tb_end;
+    TranslationBlock *tb;
+    int n;
+
+    if (!p) {
+        return true;
+    }
+    if (!p->first_tb) {
+        /* no code left on the page: stop using slow writes */
+        tlb_unprotect_code(start);
+        return true;
+    }
+    PAGE_FOR_EACH_TB(p, tb, n) {
+        if (n == 0) {
+            tb_start = tb_page_addr0(tb);
+            tb_end = tb_start + tb->size;
+        } else {
+            tb_start = tb_page_addr1(tb);
+            tb_end = tb_start + ((tb_page_addr0(tb) + tb->size)
+                                 & ~TARGET_PAGE_MASK);
+        }
+        if (!(tb_end <= start || tb_start >= end)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
