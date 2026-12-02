@@ -595,6 +595,8 @@ void main_loop_poll_remove_notifier(Notifier *notify)
  */
 #define MAIN_LOOP_FULL_NS (2 * SCALE_MS)
 
+extern bool aio_idle_bh_polled_by_main_loop;      /* util/async.c */
+
 static bool main_loop_light_iteration(void)
 {
     static int64_t last_full;
@@ -633,6 +635,7 @@ static bool main_loop_light_iteration(void)
         qatomic_set(&ctx->notify_me, qatomic_read(&ctx->notify_me) - 2);
     }
     aio_notify_accept(ctx);
+    aio_idle_bh_polled_by_main_loop = true;
     aio_bh_poll(ctx);
     qemu_clock_run_all_timers();
     return true;

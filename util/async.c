@@ -315,6 +315,17 @@ aio_ctx_prepare(GSource *source, gint    *timeout)
     return *timeout == 0;
 }
 
+/*
+ * GLib dispatches only the sources of the best ready priority.  An idle
+ * bottom half that re-arms itself on every run (the ISA DMA BH does while
+ * a sound card is playing) used to make this default-priority source
+ * ready in every iteration, so lower-priority sources -- the GTK redraw --
+ * never ran and the guest window stayed black.  The main loop polls idle
+ * bottom halves itself in its light iterations (util/main-loop.c) and sets
+ * this; they then no longer count as a reason to dispatch.
+ */
+bool aio_idle_bh_polled_by_main_loop;
+
 static gboolean
 aio_ctx_check(GSource *source)
 {
@@ -328,7 +339,8 @@ aio_ctx_check(GSource *source)
 
     QSLIST_FOREACH_RCU(bh, &ctx->bh_list, next) {
         int flags = qatomic_load_acquire(&bh->flags);
-        if ((flags & (BH_SCHEDULED | BH_DELETED)) == BH_SCHEDULED) {
+        if ((flags & (BH_SCHEDULED | BH_DELETED)) == BH_SCHEDULED &&
+            !(aio_idle_bh_polled_by_main_loop && (flags & BH_IDLE))) {
             return true;
         }
     }
