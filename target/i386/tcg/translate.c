@@ -3165,6 +3165,19 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
 }
 
 #include "decode-new.h"
+/*
+ * helper_enter_mmx() inline: it runs before every MMX instruction, and a
+ * helper call (with the register spills around it) costs far more than the
+ * two stores it performs.
+ */
+static void gen_enter_mmx_inline(void)
+{
+    tcg_gen_st_i32(tcg_constant_i32(0), cpu_env,
+                   offsetof(CPUX86State, fpstt));
+    tcg_gen_st_i64(tcg_constant_i64(0), cpu_env,
+                   offsetof(CPUX86State, fptags));
+}
+
 #include "emit.c.inc"
 #include "decode-new.c.inc"
 
