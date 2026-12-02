@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <poll.h>
 #include "qapi/error.h"
 #include "qemu/cutils.h"
 #include "qemu/timer.h"
@@ -574,6 +575,70 @@ void main_loop_poll_remove_notifier(Notifier *notify)
     notifier_remove(notify);
 }
 
+#ifndef _WIN32
+/*
+ * Light iterations.
+ *
+ * A guest that programs the PIT to a few kHz, or keeps reprogramming it
+ * from its timer interrupt handler, wakes the main loop thousands of times
+ * a second (timer expiry, or aio_notify() from timer_mod() in the vCPU
+ * thread).  With a GUI attached every full iteration walks all GLib
+ * sources (X11/Wayland socket, audio, ...) with the BQL held -- well over
+ * 100us on a small ARM core.  The vCPU thread then blocks on the BQL at
+ * each port access of the interrupt handler, the handler takes longer than
+ * the timer period, and the guest never leaves interrupt context.
+ *
+ * So between two full iterations (at most MAIN_LOOP_FULL_NS apart) only
+ * wait on the AioContext notifier, and service just timers and bottom
+ * halves, which is all a timer expiry or an aio_notify() can ask for.
+ * File descriptor sources see a latency of at most MAIN_LOOP_FULL_NS.
+ */
+#define MAIN_LOOP_FULL_NS (2 * SCALE_MS)
+
+static bool main_loop_light_iteration(void)
+{
+    static int64_t last_full;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int64_t budget = last_full + MAIN_LOOP_FULL_NS - now;
+    int64_t deadline = timerlistgroup_deadline_ns(&main_loop_tlg);
+    AioContext *ctx = qemu_aio_context;
+    int64_t timeout;
+
+    if (budget <= 0 || budget > MAIN_LOOP_FULL_NS) {
+        last_full = now;
+        return false;
+    }
+    timeout = deadline < 0 ? budget : MIN(deadline, budget);
+    {
+        struct pollfd pfd = {
+            .fd = event_notifier_get_fd(&ctx->notifier),
+            .events = POLLIN,
+        };
+        struct timespec ts = {
+            .tv_sec = 0,
+            .tv_nsec = MAX(timeout, 0),
+        };
+
+        /*
+         * Same protocol as aio_poll(): ask aio_notify() to wake us through
+         * the notifier.  Always drop the BQL and poll, even when
+         * ctx->notified is already set (an idle BH re-arming itself sets it
+         * on every pass): the vCPU must get its turn.
+         */
+        qatomic_set(&ctx->notify_me, qatomic_read(&ctx->notify_me) + 2);
+        smp_mb();
+        qemu_mutex_unlock_iothread();
+        ppoll(&pfd, 1, &ts, NULL);
+        qemu_mutex_lock_iothread();
+        qatomic_set(&ctx->notify_me, qatomic_read(&ctx->notify_me) - 2);
+    }
+    aio_notify_accept(ctx);
+    aio_bh_poll(ctx);
+    qemu_clock_run_all_timers();
+    return true;
+}
+#endif
+
 void main_loop_wait(int nonblocking)
 {
     MainLoopPoll mlpoll = {
@@ -587,6 +652,11 @@ void main_loop_wait(int nonblocking)
     if (nonblocking) {
         mlpoll.timeout = 0;
     }
+#ifndef _WIN32
+    else if (!icount_enabled() && main_loop_light_iteration()) {
+        return;
+    }
+#endif
 
     /* poll any events */
     g_array_set_size(gpollfds, 0); /* reset for new iteration */

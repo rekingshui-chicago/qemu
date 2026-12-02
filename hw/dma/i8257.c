@@ -29,6 +29,7 @@
 #include "hw/dma/i8257.h"
 #include "qapi/error.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
 #include "trace.h"
@@ -346,18 +347,36 @@ static void i8257_channel_run(I8257State *d, int ichan)
     }
 }
 
+static int64_t i8257_last_run;
+static bool i8257_urgent;
+
 static void i8257_dma_run(void *opaque)
 {
     I8257State *d = opaque;
     int ichan;
     int rearm = 0;
+    int64_t now;
 
     if (d->running) {
         rearm = 1;
         goto out;
-    } else {
-        d->running = 1;
     }
+    /*
+     * This is an idle bottom half: it runs on every main loop iteration.
+     * A guest that programs the PIT to a few kHz wakes the main loop that
+     * often, and running the transfer handlers (sound card -> host audio
+     * backend) each time keeps the BQL away from the vCPU.  Device data
+     * does not need a finer grain than a couple of milliseconds unless the
+     * device asked for service explicitly.
+     */
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (!i8257_urgent && now - i8257_last_run < 2 * SCALE_MS) {
+        rearm = 1;
+        goto out;
+    }
+    i8257_urgent = false;
+    i8257_last_run = now;
+    d->running = 1;
 
     for (ichan = 0; ichan < 4; ichan++) {
         int mask;
@@ -461,6 +480,7 @@ static void i8257_dma_schedule(IsaDma *obj)
 {
     I8257State *d = I8257(obj);
     if (d->dma_bh_scheduled) {
+        i8257_urgent = true;
         qemu_notify_event();
     }
 }
