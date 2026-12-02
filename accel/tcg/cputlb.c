@@ -1500,6 +1500,26 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
   victim_tlb_hit(env, mmu_idx, index, offsetof(CPUTLBEntry, TY), \
                  (ADDR) & TARGET_PAGE_MASK)
 
+/*
+ * Test one page's dirty bit.  cpu_physical_memory_get_dirty_flag() runs a
+ * generic range scan (find_next_bit) for this; guests that keep code and
+ * data on the same page come through notdirty_write() for every store to
+ * such a page, so the single-bit form matters.
+ */
+static inline bool ram_page_dirty(ram_addr_t addr, unsigned client)
+{
+    unsigned long page = addr >> TARGET_PAGE_BITS;
+    DirtyMemoryBlocks *blocks;
+    bool ret;
+
+    rcu_read_lock();
+    blocks = qatomic_rcu_read(&ram_list.dirty_memory[client]);
+    ret = test_bit(page % DIRTY_MEMORY_BLOCK_SIZE,
+                   blocks->blocks[page / DIRTY_MEMORY_BLOCK_SIZE]);
+    rcu_read_unlock();
+    return ret;
+}
+
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                            CPUTLBEntryFull *full, uintptr_t retaddr)
 {
@@ -1507,7 +1527,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 
-    if (!cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
+    if (!ram_page_dirty(ram_addr, DIRTY_MEMORY_CODE)) {
         /*
          * Single-threaded TCG: skip the page_collection lock/unlock (GTree
          * allocation + locking the pages of every TB on this page) when the
@@ -1526,10 +1546,19 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      * Set both VGA and migration bits for simplicity and to remove
      * the notdirty callback faster.
      */
-    cpu_physical_memory_set_dirty_range(ram_addr, size, DIRTY_CLIENTS_NOCODE);
+    if (!ram_page_dirty(ram_addr, DIRTY_MEMORY_VGA) ||
+        !ram_page_dirty(ram_addr, DIRTY_MEMORY_MIGRATION)) {
+        /* the atomic bitmap updates are only needed the first time */
+        cpu_physical_memory_set_dirty_range(ram_addr, size,
+                                            DIRTY_CLIENTS_NOCODE);
+    }
 
-    /* We remove the notdirty callback only if the code has been flushed. */
-    if (!cpu_physical_memory_is_clean(ram_addr)) {
+    /*
+     * We remove the notdirty callback only if the code has been flushed.
+     * VGA and migration are dirty at this point, so the page is "clean"
+     * exactly when it still contains translated code.
+     */
+    if (ram_page_dirty(ram_addr, DIRTY_MEMORY_CODE)) {
         trace_memory_notdirty_set_dirty(mem_vaddr);
         tlb_set_dirty(cpu, mem_vaddr);
     }
