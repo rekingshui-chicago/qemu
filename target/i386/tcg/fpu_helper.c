@@ -153,12 +153,359 @@ static void merge_exception_flags(CPUX86State *env, uint8_t old_flags)
                        (new_flags & float_flag_input_denormal ? FPUS_DE : 0)));
 }
 
-static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+
+/*
+ * x87 host-FP fast paths.
+ *
+ * Emulating x87 through softfloat's floatx80 is very slow on hosts without
+ * an 80-bit format.  Windows 9x era games run with the x87 precision control
+ * set to 53 bits and nearly all of their operands are values that fit a
+ * double exactly.  For those cases the host's IEEE double arithmetic gives a
+ * bit-identical result:
+ *   - precision control is 53 bits and rounding is nearest-even, so the
+ *     significand is rounded exactly as a double operation rounds it;
+ *   - both operands are exactly representable as normal doubles (or zero);
+ *   - the result is a normal double (or an exact zero), so the extended
+ *     exponent range of x87 does not come into play;
+ *   - all exceptions are masked and FPUS_PE is already set, so the only flag
+ *     the operation could raise (inexact) changes nothing.
+ * Anything else falls back to softfloat.  Loads from float32/float64 and
+ * stores of exactly representable values are exact conversions and raise no
+ * flags, so they are done with integer bit manipulation.
+ *
+ * QEMU_X87_FAST=0 disables the fast paths, =2 runs both paths and compares
+ * (verification), QEMU_X87_STATS=1 prints hit counters to stderr.
+ */
+#include <float.h>
+
+static int x87_fast_mode = -1;
+static bool x87_stats_on;
+static uint64_t x87_n_fast, x87_n_slow, x87_n_mismatch, x87_n_prec_s, x87_n_prec_x;
+
+static inline int x87_mode(void)
+{
+    if (unlikely(x87_fast_mode < 0)) {
+        const char *e = getenv("QEMU_X87_FAST");
+        x87_fast_mode = e ? atoi(e) : 1;
+        x87_stats_on = getenv("QEMU_X87_STATS") != NULL;
+    }
+    return x87_fast_mode;
+}
+
+static void x87_stats_tick(void)
+{
+    if (x87_stats_on && ((x87_n_fast + x87_n_slow) & 0xffffff) == 0) {
+        fprintf(stderr, "[x87] fast=%" PRIu64 " slow=%" PRIu64 " (%.1f%% fast)"
+                " mismatch=%" PRIu64 " slow_prec24=%" PRIu64 " slow_prec64=%" PRIu64 "\n",
+                x87_n_fast, x87_n_slow,
+                100.0 * x87_n_fast / (x87_n_fast + x87_n_slow),
+                x87_n_mismatch, x87_n_prec_s, x87_n_prec_x);
+    }
+}
+
+/* floatx80 -> double, only if exactly representable as a normal double or zero */
+static inline bool x87_x80_to_double(floatx80 a, double *d)
+{
+    union { double d; uint64_t u; } u;
+    uint64_t frac = a.low;
+    int exp = a.high & 0x7fff;
+    uint64_t sign = (uint64_t)(a.high >> 15) << 63;
+    int e;
+
+    if (exp == 0 && frac == 0) {
+        u.u = sign;
+        *d = u.d;
+        return true;
+    }
+    if (!(frac >> 63) || (frac & 0x7ff)) {
+        return false;               /* not normalised, or needs > 53 bits */
+    }
+    e = exp - 16383;
+    if (e < -1022 || e > 1023) {
+        return false;               /* also rejects infinities and NaNs */
+    }
+    u.u = sign | ((uint64_t)(e + 1023) << 52) | ((frac << 1) >> 12);
+    *d = u.d;
+    return true;
+}
+
+/* double (normal or zero only) -> floatx80, exact */
+static inline bool x87_double_to_x80(double d, floatx80 *r)
+{
+    union { double d; uint64_t u; } u = { .d = d };
+    int exp = (u.u >> 52) & 0x7ff;
+    uint64_t frac = u.u & 0xfffffffffffffULL;
+    uint16_t sign = (u.u >> 63) << 15;
+
+    if (exp == 0) {
+        if (frac) {
+            return false;
+        }
+        r->low = 0;
+        r->high = sign;
+        return true;
+    }
+    if (exp == 0x7ff) {
+        return false;
+    }
+    r->low = (1ULL << 63) | (frac << 11);
+    r->high = sign | (exp - 1023 + 16383);
+    return true;
+}
+
+/* float32 bits (normal or zero only) -> floatx80, exact */
+static inline bool x87_f32_to_x80(uint32_t v, floatx80 *r)
+{
+    int exp = (v >> 23) & 0xff;
+    uint64_t frac = v & 0x7fffff;
+    uint16_t sign = (v >> 31) << 15;
+
+    if (exp == 0) {
+        if (frac) {
+            return false;
+        }
+        r->low = 0;
+        r->high = sign;
+        return true;
+    }
+    if (exp == 0xff) {
+        return false;
+    }
+    r->low = (1ULL << 63) | (frac << 40);
+    r->high = sign | (exp - 127 + 16383);
+    return true;
+}
+
+/* floatx80 -> float32 bits, only if exactly representable (normal or zero) */
+static inline bool x87_x80_to_f32(floatx80 a, uint32_t *v)
+{
+    uint64_t frac = a.low;
+    int exp = a.high & 0x7fff;
+    uint32_t sign = (uint32_t)(a.high >> 15) << 31;
+    int e;
+
+    if (exp == 0 && frac == 0) {
+        *v = sign;
+        return true;
+    }
+    if (!(frac >> 63) || (frac & 0xffffffffffULL)) {
+        return false;
+    }
+    e = exp - 16383;
+    if (e < -126 || e > 127) {
+        return false;
+    }
+    *v = sign | ((uint32_t)(e + 127) << 23) | (uint32_t)((frac << 1) >> 41);
+    return true;
+}
+
+enum { X87_ADD, X87_SUB, X87_MUL, X87_DIV };
+
+static inline bool x87_arith_fast(CPUX86State *env, int op,
+                                  floatx80 a, floatx80 b, floatx80 *res)
+{
+    double da, db, dr, ad;
+
+    if (env->fp_status.floatx80_rounding_precision != floatx80_precision_d) {
+        if (x87_stats_on) {
+            if (env->fp_status.floatx80_rounding_precision == floatx80_precision_s) {
+                x87_n_prec_s++;
+            } else {
+                x87_n_prec_x++;
+            }
+        }
+        return false;
+    }
+    if (get_float_rounding_mode(&env->fp_status) != float_round_nearest_even ||
+        (env->fpuc & FPUC_EM) != FPUC_EM || !(env->fpus & FPUS_PE)) {
+        return false;
+    }
+    if (!x87_x80_to_double(a, &da) || !x87_x80_to_double(b, &db)) {
+        return false;
+    }
+    switch (op) {
+    case X87_ADD:
+        dr = da + db;
+        break;
+    case X87_SUB:
+        dr = da - db;
+        break;
+    case X87_MUL:
+        dr = da * db;
+        if (dr == 0.0 && da != 0.0 && db != 0.0) {
+            return false;           /* underflow */
+        }
+        break;
+    default:
+        if (db == 0.0) {
+            return false;           /* divide by zero / invalid */
+        }
+        dr = da / db;
+        if (dr == 0.0 && da != 0.0) {
+            return false;           /* underflow */
+        }
+        break;
+    }
+    if (dr != 0.0) {
+        ad = fabs(dr);
+        if (!(ad >= DBL_MIN && ad <= DBL_MAX)) {
+            return false;           /* subnormal, overflow, inf or NaN */
+        }
+    }
+    return x87_double_to_x80(dr, res);
+}
+
+static floatx80 x87_arith_slow(CPUX86State *env, int op, floatx80 a, floatx80 b)
 {
     uint8_t old_flags = save_exception_flags(env);
-    floatx80 ret = floatx80_div(a, b, &env->fp_status);
+    floatx80 ret;
+
+    switch (op) {
+    case X87_ADD:
+        ret = floatx80_add(a, b, &env->fp_status);
+        break;
+    case X87_SUB:
+        ret = floatx80_sub(a, b, &env->fp_status);
+        break;
+    case X87_MUL:
+        ret = floatx80_mul(a, b, &env->fp_status);
+        break;
+    default:
+        ret = floatx80_div(a, b, &env->fp_status);
+        break;
+    }
     merge_exception_flags(env, old_flags);
     return ret;
+}
+
+static inline floatx80 x87_arith(CPUX86State *env, int op, floatx80 a, floatx80 b)
+{
+    int mode = x87_mode();
+    floatx80 r;
+
+    if (mode && x87_arith_fast(env, op, a, b, &r)) {
+        if (unlikely(mode == 2)) {
+            uint16_t fpus = env->fpus;
+            floatx80 s = x87_arith_slow(env, op, a, b);
+            if (s.low != r.low || s.high != r.high || env->fpus != fpus) {
+                if (x87_n_mismatch++ < 20) {
+                    fprintf(stderr, "[x87] MISMATCH op=%d a=%04x:%016" PRIx64
+                            " b=%04x:%016" PRIx64 " fast=%04x:%016" PRIx64
+                            " slow=%04x:%016" PRIx64 " fpus %04x->%04x\n",
+                            op, a.high, a.low, b.high, b.low, r.high, r.low,
+                            s.high, s.low, fpus, env->fpus);
+                }
+                r = s;
+            }
+        }
+        x87_n_fast++;
+        x87_stats_tick();
+        return r;
+    }
+    x87_n_slow++;
+    x87_stats_tick();
+    return x87_arith_slow(env, op, a, b);
+}
+
+
+/* Verification helper: flags raised by a softfloat conversion, old flags kept */
+#define X87_VERIFY_CONV(expr_slow, cmp_ok)                                   \
+    do {                                                                     \
+        uint8_t old__ = save_exception_flags(env);                           \
+        expr_slow;                                                           \
+        uint8_t new__ = get_float_exception_flags(&env->fp_status);          \
+        set_float_exception_flags(old__, &env->fp_status);                   \
+        if (!(cmp_ok) || new__) {                                            \
+            if (x87_n_mismatch++ < 20) {                                     \
+                fprintf(stderr, "[x87] CONV MISMATCH at %s flags=%02x\n",   \
+                        __func__, new__);                                    \
+            }                                                                \
+        }                                                                    \
+    } while (0)
+
+static inline bool x87_ld32(CPUX86State *env, uint32_t val, floatx80 *dst)
+{
+    int mode = x87_mode();
+    floatx80 r;
+
+    if (!mode || !x87_f32_to_x80(val, &r)) {
+        x87_n_slow++;
+        return false;
+    }
+    if (unlikely(mode == 2)) {
+        union { float32 f; uint32_t i; } u = { .i = val };
+        floatx80 sl;
+        X87_VERIFY_CONV(sl = float32_to_floatx80(u.f, &env->fp_status),
+                        sl.low == r.low && sl.high == r.high);
+    }
+    *dst = r;
+    x87_n_fast++;
+    return true;
+}
+
+static inline bool x87_ld64(CPUX86State *env, uint64_t val, floatx80 *dst)
+{
+    int mode = x87_mode();
+    union { double d; uint64_t u; } uv = { .u = val };
+    floatx80 r;
+
+    /* with 24-bit precision control softfloat rounds the load: keep that */
+    if (!mode ||
+        env->fp_status.floatx80_rounding_precision == floatx80_precision_s ||
+        !x87_double_to_x80(uv.d, &r)) {
+        x87_n_slow++;
+        return false;
+    }
+    if (unlikely(mode == 2)) {
+        union { float64 f; uint64_t i; } u = { .i = val };
+        floatx80 sl;
+        X87_VERIFY_CONV(sl = float64_to_floatx80(u.f, &env->fp_status),
+                        sl.low == r.low && sl.high == r.high);
+    }
+    *dst = r;
+    x87_n_fast++;
+    return true;
+}
+
+static inline bool x87_st32(CPUX86State *env, floatx80 a, uint32_t *out)
+{
+    int mode = x87_mode();
+    uint32_t v;
+
+    if (!mode || !x87_x80_to_f32(a, &v)) {
+        x87_n_slow++;
+        return false;
+    }
+    if (unlikely(mode == 2)) {
+        union { float32 f; uint32_t i; } u;
+        X87_VERIFY_CONV(u.f = floatx80_to_float32(a, &env->fp_status), u.i == v);
+    }
+    *out = v;
+    x87_n_fast++;
+    return true;
+}
+
+static inline bool x87_st64(CPUX86State *env, floatx80 a, uint64_t *out)
+{
+    int mode = x87_mode();
+    union { double d; uint64_t u; } uv;
+
+    if (!mode || !x87_x80_to_double(a, &uv.d)) {
+        x87_n_slow++;
+        return false;
+    }
+    if (unlikely(mode == 2)) {
+        union { float64 f; uint64_t i; } u;
+        X87_VERIFY_CONV(u.f = floatx80_to_float64(a, &env->fp_status), u.i == uv.u);
+    }
+    *out = uv.u;
+    x87_n_fast++;
+    return true;
+}
+
+static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+{
+    return x87_arith(env, X87_DIV, a, b);
 }
 
 static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
@@ -175,7 +522,12 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
 
 void helper_flds_FT0(CPUX86State *env, uint32_t val)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
+
+    if (x87_ld32(env, val, &FT0)) {
+        return;
+    }
+    old_flags = save_exception_flags(env);
     union {
         float32 f;
         uint32_t i;
@@ -188,7 +540,12 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
 
 void helper_fldl_FT0(CPUX86State *env, uint64_t val)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
+
+    if (x87_ld64(env, val, &FT0)) {
+        return;
+    }
+    old_flags = save_exception_flags(env);
     union {
         float64 f;
         uint64_t i;
@@ -206,7 +563,7 @@ void helper_fildl_FT0(CPUX86State *env, int32_t val)
 
 void helper_flds_ST0(CPUX86State *env, uint32_t val)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int new_fpstt;
     union {
         float32 f;
@@ -214,6 +571,12 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
     } u;
 
     new_fpstt = (env->fpstt - 1) & 7;
+    if (x87_ld32(env, val, &env->fpregs[new_fpstt].d)) {
+        env->fpstt = new_fpstt;
+        env->fptags[new_fpstt] = 0; /* validate stack entry */
+        return;
+    }
+    old_flags = save_exception_flags(env);
     u.i = val;
     env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
     env->fpstt = new_fpstt;
@@ -223,7 +586,7 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
 
 void helper_fldl_ST0(CPUX86State *env, uint64_t val)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     int new_fpstt;
     union {
         float64 f;
@@ -231,6 +594,12 @@ void helper_fldl_ST0(CPUX86State *env, uint64_t val)
     } u;
 
     new_fpstt = (env->fpstt - 1) & 7;
+    if (x87_ld64(env, val, &env->fpregs[new_fpstt].d)) {
+        env->fpstt = new_fpstt;
+        env->fptags[new_fpstt] = 0; /* validate stack entry */
+        return;
+    }
+    old_flags = save_exception_flags(env);
     u.i = val;
     env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
     env->fpstt = new_fpstt;
@@ -273,12 +642,16 @@ void helper_fildll_ST0(CPUX86State *env, int64_t val)
 
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     union {
         float32 f;
         uint32_t i;
     } u;
 
+    if (x87_st32(env, ST0, &u.i)) {
+        return u.i;
+    }
+    old_flags = save_exception_flags(env);
     u.f = floatx80_to_float32(ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
     return u.i;
@@ -286,12 +659,17 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
 
 uint64_t helper_fstl_ST0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
+    uint8_t old_flags;
     union {
         float64 f;
         uint64_t i;
     } u;
+    uint64_t fast;
 
+    if (x87_st64(env, ST0, &fast)) {
+        return fast;
+    }
+    old_flags = save_exception_flags(env);
     u.f = floatx80_to_float64(ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
     return u.i;
@@ -504,30 +882,22 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
 
 void helper_fadd_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = x87_arith(env, X87_ADD, ST0, FT0);
 }
 
 void helper_fmul_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = x87_arith(env, X87_MUL, ST0, FT0);
 }
 
 void helper_fsub_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = x87_arith(env, X87_SUB, ST0, FT0);
 }
 
 void helper_fsubr_ST0_FT0(CPUX86State *env)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = x87_arith(env, X87_SUB, FT0, ST0);
 }
 
 void helper_fdiv_ST0_FT0(CPUX86State *env)
@@ -544,30 +914,22 @@ void helper_fdivr_ST0_FT0(CPUX86State *env)
 
 void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = x87_arith(env, X87_ADD, ST(st_index), ST0);
 }
 
 void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = x87_arith(env, X87_MUL, ST(st_index), ST0);
 }
 
 void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = x87_arith(env, X87_SUB, ST(st_index), ST0);
 }
 
 void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
 {
-    uint8_t old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = x87_arith(env, X87_SUB, ST0, ST(st_index));
 }
 
 void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
