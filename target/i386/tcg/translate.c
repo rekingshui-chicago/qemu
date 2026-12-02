@@ -2558,7 +2558,12 @@ static void gen_movl_seg_T0(DisasContext *s, X86Seg seg_reg)
            interrupts for the next instruction */
         if (seg_reg == R_SS) {
             s->base.is_jmp = DISAS_EOB_INHIBIT_IRQ;
-        } else if (CODE32(s) && seg_reg < R_FS) {
+        } else if (CODE32(s) && seg_reg < R_FS && !ADDSEG(s)) {
+            /*
+             * Only ADDSEG can change here.  If it is already set, this TB
+             * adds the (runtime) segment bases to every address, which stays
+             * correct whatever the new bases are, so translation can go on.
+             */
             s->base.is_jmp = DISAS_EOB_NEXT;
         }
     } else {
@@ -5073,7 +5078,12 @@ static bool disas_insn(DisasContext *s, CPUState *cpu)
             /* add stack offset */
             gen_stack_update(s, val + (2 << dflag));
         }
-        s->base.is_jmp = DISAS_EOB_ONLY;
+        /*
+         * Like ljmp/lcall: CS and hflags may have changed, but a far return
+         * cannot change IF, so there is no need to go back to the main loop;
+         * look the next TB up directly.
+         */
+        s->base.is_jmp = DISAS_JUMP;
         break;
     case 0xcb: /* lret */
         val = 0;
