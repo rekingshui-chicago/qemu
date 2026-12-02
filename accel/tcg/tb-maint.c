@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitmap.h"
 #include "exec/cputlb.h"
 #include "exec/log.h"
 #include "exec/exec-all.h"
@@ -427,6 +428,27 @@ static inline void tb_page_add(PageDesc *p, TranslationBlock *tb,
     if (!page_already_protected) {
         tlb_protect_code(page_addr);
     }
+    {
+        /* record the bytes of this page covered by @tb */
+        tb_page_addr_t tb_end = tb_page_addr0(tb) + tb->size;
+        unsigned long first, last;
+
+        if (n == 0) {
+            first = tb_page_addr0(tb) & ~TARGET_PAGE_MASK;
+            last = MIN(first + tb->size, TARGET_PAGE_SIZE);
+        } else {
+            first = 0;
+            last = tb_end & ~TARGET_PAGE_MASK;
+        }
+        if (!p->code_bitmap) {
+            p->code_bitmap = bitmap_new(TARGET_PAGE_SIZE);
+        } else if (!page_already_protected) {
+            bitmap_zero(p->code_bitmap, TARGET_PAGE_SIZE);
+        }
+        if (last > first) {
+            bitmap_set(p->code_bitmap, first, last - first);
+        }
+    }
 #endif
 }
 
@@ -648,6 +670,14 @@ bool tb_page_write_misses_code(tb_page_addr_t start, int len)
         /* no code left on the page: stop using slow writes */
         tlb_unprotect_code(start);
         return true;
+    }
+    if (p->code_bitmap) {
+        unsigned long off = start & ~TARGET_PAGE_MASK;
+
+        /* O(1): no translated byte in [start, start+len) */
+        if (find_next_bit(p->code_bitmap, TARGET_PAGE_SIZE, off) >= off + len) {
+            return true;
+        }
     }
     PAGE_FOR_EACH_TB(p, tb, n) {
         if (n == 0) {

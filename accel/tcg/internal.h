@@ -32,6 +32,13 @@ typedef struct PageDesc {
 #endif
 #ifdef CONFIG_SOFTMMU
     QemuSpin lock;
+    /*
+     * Superset of the bytes of this page covered by any TB added since the
+     * page last went from "no code" to "has code".  It never shrinks while
+     * the page has code, so a clear bit proves the byte is not translated
+     * code.  Lazily allocated; reset when the first TB is (re)added.
+     */
+    unsigned long *code_bitmap;
 #endif
 } PageDesc;
 
