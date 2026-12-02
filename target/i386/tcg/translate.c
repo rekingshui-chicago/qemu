@@ -77,6 +77,7 @@ static TCGv_i64 cpu_bndu[4];
 
 typedef struct DisasContext {
     DisasContextBase base;
+    bool flags_unstable;     /* hflags at TB exit may differ from tb->flags */
 
     target_ulong pc;       /* pc = eip + cs_base */
     target_ulong cs_base;  /* base of CS segment */
@@ -2558,13 +2559,20 @@ static void gen_movl_seg_T0(DisasContext *s, X86Seg seg_reg)
            interrupts for the next instruction */
         if (seg_reg == R_SS) {
             s->base.is_jmp = DISAS_EOB_INHIBIT_IRQ;
-        } else if (CODE32(s) && seg_reg < R_FS && !ADDSEG(s)) {
-            /*
-             * Only ADDSEG can change here.  If it is already set, this TB
-             * adds the (runtime) segment bases to every address, which stays
-             * correct whatever the new bases are, so translation can go on.
-             */
-            s->base.is_jmp = DISAS_EOB_NEXT;
+        } else if (CODE32(s) && seg_reg < R_FS) {
+            if (!ADDSEG(s)) {
+                s->base.is_jmp = DISAS_EOB_NEXT;
+            } else {
+                /*
+                 * Only ADDSEG can change here.  With ADDSEG already set this
+                 * TB adds the runtime segment bases to every address, which
+                 * stays correct whatever the new bases are, so translation
+                 * can go on.  But the hflags at the exit of this TB are no
+                 * longer a function of its entry flags, so it must not be
+                 * chained to a fixed successor: see gen_jmp_rel().
+                 */
+                s->flags_unstable = true;
+            }
         }
     } else {
         gen_op_movl_seg_T0_vm(s, seg_reg);
@@ -2878,7 +2886,13 @@ static void gen_jr(DisasContext *s)
 /* Jump to eip+diff, truncating the result to OT. */
 static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
 {
-    bool use_goto_tb = s->jmp_opt;
+    /*
+     * A chained goto_tb always enters the same successor, which was looked
+     * up with the flags of one particular execution.  If this TB may leave
+     * with different hflags from run to run, go through the lookup helper,
+     * which re-reads the CPU state.
+     */
+    bool use_goto_tb = s->jmp_opt && !s->flags_unstable;
     target_ulong mask = -1;
     target_ulong new_pc = s->pc + diff;
     target_ulong new_eip = new_pc - s->cs_base;
@@ -6929,6 +6943,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     int cpl = (flags >> HF_CPL_SHIFT) & 3;
     int iopl = (flags >> IOPL_SHIFT) & 3;
 
+    dc->flags_unstable = false;
     dc->cs_base = dc->base.tb->cs_base;
     dc->pc_save = dc->base.pc_next;
     dc->flags = flags;
