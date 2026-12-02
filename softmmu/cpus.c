@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/processor.h"
 #include "monitor/monitor.h"
 #include "qemu/coroutine-tls.h"
 #include "qapi/error.h"
@@ -500,6 +501,23 @@ void qemu_mutex_lock_iothread_impl(const char *file, int line)
     QemuMutexLockFunc bql_lock = qatomic_read(&qemu_bql_mutex_lock_func);
 
     g_assert(!qemu_mutex_iothread_locked());
+    /*
+     * A vCPU thread takes the BQL for every port or MMIO access, and the
+     * main loop holds it in short bursts thousands of times a second.
+     * Going to sleep on each collision costs a futex wait plus a wake-up
+     * (tens of microseconds, and the vCPU lost a quarter of its time that
+     * way in a game).  The vCPU has a core to itself, so spin briefly
+     * before blocking.
+     */
+    if (current_cpu) {
+        for (int i = 0; i < 4000; i++) {
+            if (qemu_mutex_trylock(&qemu_global_mutex) == 0) {
+                set_iothread_locked(true);
+                return;
+            }
+            cpu_relax();
+        }
+    }
     bql_lock(&qemu_global_mutex, file, line);
     set_iothread_locked(true);
 }

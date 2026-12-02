@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/memfd.h"
+#include "qemu/main-loop.h"
 #include "qemu/units.h"
 #include "sysemu/reset.h"
 #include "qapi/error.h"
@@ -1468,6 +1469,7 @@ void vga_dirty_log_stop(VGACommonState *s)
  */
 static void vga_draw_graphic(VGACommonState *s, int full_update)
 {
+    bool bql_was_held;
     DisplaySurface *surface = qemu_console_surface(s->con);
     int y1, y, update, linesize, y_start, double_scan, mask, depth;
     int width, height, shift_control, bwidth, bits;
@@ -1672,6 +1674,17 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
                                                       DIRTY_MEMORY_VGA);
     }
 
+    /*
+     * Converting the changed scanlines is the bulk of a display update and
+     * only reads guest video memory and a few registers.  Run it without
+     * the BQL so that the vCPU thread is not stalled at its next port
+     * access for the duration: the surface is only replaced from this
+     * thread, and video memory accesses are masked to the vram size.
+     */
+    bql_was_held = qemu_mutex_iothread_locked();
+    if (bql_was_held) {
+        qemu_mutex_unlock_iothread();
+    }
     for(y = 0; y < height; y++) {
         addr = addr1;
         if (!(s->cr[VGA_CRTC_MODE] & 1)) {
@@ -1734,6 +1747,9 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
         /* flush to display */
         dpy_gfx_update(s->con, 0, y_start,
                        disp_width, y - y_start);
+    }
+    if (bql_was_held) {
+        qemu_mutex_lock_iothread();
     }
     g_free(snap);
     memset(s->invalidated_y_table, 0, sizeof(s->invalidated_y_table));

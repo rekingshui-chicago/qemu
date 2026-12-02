@@ -536,4 +536,7 @@ bool qemu_console_fill_device_address(QemuConsole *con,
                                       size_t size,
                                       Error **errp);
 
+/* optional: UI tells whether a text console is currently on screen */
+extern bool (*qemu_console_shown_hook)(QemuConsole *con);
+
 #endif

@@ -177,6 +177,16 @@ static VirtualConsole *gd_vc_find_current(GtkDisplayState *s)
     return gd_vc_find_by_page(s, page);
 }
 
+static GtkDisplayState *gd_the_state;
+
+static bool gd_console_shown(QemuConsole *con)
+{
+    VirtualConsole *vc = gd_the_state ? gd_vc_find_current(gd_the_state) : NULL;
+
+    return !gd_the_state ||
+           (vc && vc->type == GD_VC_GFX && vc->gfx.dcl.con == con);
+}
+
 static bool gd_is_grab_active(GtkDisplayState *s)
 {
     return gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(s->grab_item));
@@ -815,7 +825,32 @@ static gboolean gd_draw_event(GtkWidget *widget, cairo_t *cr, void *opaque)
         return FALSE;
     }
 
-    gd_update_monitor_refresh_rate(vc, vc->window ? vc->window : s->window);
+    /*
+
+     * This is a synchronous round trip to the X server (XGetGeometry); it
+
+     * used to run for every draw event with the BQL held.  The monitor a
+
+     * window is on does not change that often.
+
+     */
+
+    {
+
+        static int64_t last_rate_check;
+
+        int64_t now_ms = g_get_monotonic_time() / 1000;
+
+
+        if (now_ms - last_rate_check >= 1000) {
+
+            last_rate_check = now_ms;
+
+            gd_update_monitor_refresh_rate(vc, vc->window ? vc->window : s->window);
+
+        }
+
+    }
 
     fbw = surface_width(vc->gfx.ds);
     fbh = surface_height(vc->gfx.ds);
@@ -855,12 +890,30 @@ static gboolean gd_draw_event(GtkWidget *widget, cairo_t *cr, void *opaque)
        to cut out the whole */
     cairo_rectangle(cr, mx + fbw, my,
                     -1 * fbw, fbh);
-    cairo_fill(cr);
+    /*
+     * Scaling the guest framebuffer into the window takes milliseconds on
+     * a small host.  Do it without the BQL: with it held the vCPU thread
+     * stalled at its next port access for the whole paint (up to 25ms per
+     * frame in a game).  The surface is only replaced from this thread
+     * (gd_switch), and its pixels are either written by this thread or are
+     * guest memory that the vCPU writes without the BQL anyway.
+     */
+    {
+        bool bql = qemu_mutex_iothread_locked();
 
-    cairo_scale(cr, vc->gfx.scale_x, vc->gfx.scale_y);
-    cairo_set_source_surface(cr, vc->gfx.surface,
-                             mx / vc->gfx.scale_x, my / vc->gfx.scale_y);
-    cairo_paint(cr);
+        if (bql) {
+            qemu_mutex_unlock_iothread();
+        }
+        cairo_fill(cr);
+
+        cairo_scale(cr, vc->gfx.scale_x, vc->gfx.scale_y);
+        cairo_set_source_surface(cr, vc->gfx.surface,
+                                 mx / vc->gfx.scale_x, my / vc->gfx.scale_y);
+        cairo_paint(cr);
+        if (bql) {
+            qemu_mutex_lock_iothread();
+        }
+    }
 
     return TRUE;
 }
@@ -2324,6 +2377,9 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
     VirtualConsole *vc;
 
     GtkDisplayState *s = g_malloc0(sizeof(*s));
+
+    gd_the_state = s;
+    qemu_console_shown_hook = gd_console_shown;
     GdkDisplay *window_display;
     GtkIconTheme *theme;
     char *dir;

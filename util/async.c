@@ -68,6 +68,8 @@ struct QEMUBH {
 };
 
 /* Called concurrently from any thread */
+extern bool aio_idle_bh_polled_by_main_loop;
+
 static void aio_bh_enqueue(QEMUBH *bh, unsigned new_flags)
 {
     AioContext *ctx = bh->ctx;
@@ -85,7 +87,16 @@ static void aio_bh_enqueue(QEMUBH *bh, unsigned new_flags)
         QSLIST_INSERT_HEAD_ATOMIC(&ctx->bh_list, bh, next);
     }
 
-    aio_notify(ctx);
+    /*
+     * An idle BH is polled, not event driven.  When the main loop polls
+     * idle BHs in its light iterations, waking it for one only makes it
+     * spin: the ISA DMA BH re-arms itself on every run, each notification
+     * ended the main loop's nap at once and it kept bouncing the BQL
+     * thousands of times a second.
+     */
+    if (!((new_flags & BH_IDLE) && aio_idle_bh_polled_by_main_loop)) {
+        aio_notify(ctx);
+    }
     /*
      * Workaround for record/replay.
      * vCPU execution should be suspended when new BH is set.

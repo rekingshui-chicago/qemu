@@ -148,6 +148,8 @@ static QEMUTimer *cursor_timer;
 static void text_console_do_init(Chardev *chr, DisplayState *ds);
 static void dpy_refresh(DisplayState *s);
 static DisplayState *get_alloc_displaystate(void);
+bool (*qemu_console_shown_hook)(QemuConsole *con);
+
 static void text_console_update_cursor_timer(void);
 static void text_console_update_cursor(void *opaque);
 static bool displaychangelistener_has_dmabuf(DisplayChangeListener *dcl);
@@ -2461,6 +2463,15 @@ static void text_console_update_cursor(void *opaque)
             continue;
         }
         count++;
+        /*
+         * A UI that keeps text consoles on tabs has a listener on each of
+         * them, so they all count as "visible" and were redrawn completely
+         * twice a second -- about 20ms with the BQL held each time.  Let
+         * the UI say which console is really on screen.
+         */
+        if (qemu_console_shown_hook && !qemu_console_shown_hook(s)) {
+            continue;
+        }
         graphic_hw_invalidate(s);
     }
 
