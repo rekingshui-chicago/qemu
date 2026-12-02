@@ -112,8 +112,15 @@ typedef uint64_t target_ulong;
 #   define CPU_TLB_DYN_MAX_BITS                                  \
     MIN(22, TARGET_VIRT_ADDR_SPACE_BITS - TARGET_PAGE_BITS)
 #  else
+/*
+ * A full flush clears the whole table, so its cost grows with the table.
+ * Guests that touch a lot of memory between (frequent) address space
+ * switches made it grow to tens of megabytes; clearing it then took a
+ * quarter of the vCPU time.  8192 entries (256K per MMU index) still cover
+ * 32M of address space.
+ */
 #   define CPU_TLB_DYN_MAX_BITS                                  \
-    MIN_CONST(22, TARGET_VIRT_ADDR_SPACE_BITS - TARGET_PAGE_BITS)
+    MIN_CONST(13, TARGET_VIRT_ADDR_SPACE_BITS - TARGET_PAGE_BITS)
 #  endif
 # endif
 
@@ -201,6 +208,14 @@ typedef struct CPUTLBDesc {
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
     size_t n_used_entries;
+    /*
+     * Indexes of the fast table entries filled since the last flush, so
+     * that a flush can clear just those instead of the whole table.
+     * n_dirty > CPU_TLB_DIRTY_MAX means the list overflowed.
+     */
+#define CPU_TLB_DIRTY_MAX 192
+    uint16_t n_dirty;
+    uint16_t dirty[CPU_TLB_DIRTY_MAX];
     /* The next index to use in the tlb victim table.  */
     size_t vindex;
     /* The tlb victim table, in two parts.  */

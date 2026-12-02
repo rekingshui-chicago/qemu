@@ -148,7 +148,17 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)
  * high), since otherwise we are likely to have a significant amount of
  * conflict misses.
  */
-static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+static inline void tlb_note_dirty(CPUTLBDesc *desc, size_t index)
+{
+    if (desc->n_dirty < CPU_TLB_DIRTY_MAX) {
+        desc->dirty[desc->n_dirty++] = index;
+    } else {
+        desc->n_dirty = CPU_TLB_DIRTY_MAX + 1;
+    }
+}
+
+/* Returns true if the table was reallocated (contents undefined). */
+static bool tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
                                   int64_t now)
 {
     size_t old_size = tlb_n_entries(fast);
@@ -189,7 +199,7 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         if (window_expired) {
             tlb_window_reset(desc, now, desc->n_used_entries);
         }
-        return;
+        return false;
     }
 
     g_free(fast->table);
@@ -221,15 +231,29 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         fast->table = g_try_new(CPUTLBEntry, new_size);
         desc->fulltlb = g_try_new(CPUTLBEntryFull, new_size);
     }
+    return true;
 }
 
-static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+/*
+ * Guests that reload CR3 thousands of times a second (Win9x does it for
+ * every bank switch of a banked display driver) fill only a handful of
+ * entries between two flushes; clear those rather than the whole table.
+ */
+static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                                 bool fresh)
 {
     desc->n_used_entries = 0;
     desc->large_page_addr = -1;
     desc->large_page_mask = -1;
     desc->vindex = 0;
-    memset(fast->table, -1, sizeof_tlb(fast));
+    if (!fresh && desc->n_dirty <= CPU_TLB_DIRTY_MAX) {
+        for (unsigned i = 0; i < desc->n_dirty; i++) {
+            memset(&fast->table[desc->dirty[i]], -1, sizeof(CPUTLBEntry));
+        }
+    } else {
+        memset(fast->table, -1, sizeof_tlb(fast));
+    }
+    desc->n_dirty = 0;
     memset(desc->vtable, -1, sizeof(desc->vtable));
 }
 
@@ -239,8 +263,7 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
-    tlb_mmu_resize_locked(desc, fast, now);
-    tlb_mmu_flush_locked(desc, fast);
+    tlb_mmu_flush_locked(desc, fast, tlb_mmu_resize_locked(desc, fast, now));
 }
 
 static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
@@ -252,7 +275,7 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
     fast->table = g_new(CPUTLBEntry, n_entries);
     desc->fulltlb = g_new(CPUTLBEntryFull, n_entries);
-    tlb_mmu_flush_locked(desc, fast);
+    tlb_mmu_flush_locked(desc, fast, true);
 }
 
 static inline void tlb_n_used_entries_inc(CPUArchState *env, uintptr_t mmu_idx)
@@ -1276,6 +1299,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     }
 
     copy_tlb_helper_locked(te, &tn);
+    tlb_note_dirty(desc, index);
     tlb_n_used_entries_inc(env, mmu_idx);
     qemu_spin_unlock(&tlb->c.lock);
 }
@@ -1483,6 +1507,7 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
             copy_tlb_helper_locked(&tmptlb, tlb);
             copy_tlb_helper_locked(tlb, vtlb);
             copy_tlb_helper_locked(vtlb, &tmptlb);
+            tlb_note_dirty(&env_tlb(env)->d[mmu_idx], index);
             qemu_spin_unlock(&env_tlb(env)->c.lock);
 
             CPUTLBEntryFull *f1 = &env_tlb(env)->d[mmu_idx].fulltlb[index];

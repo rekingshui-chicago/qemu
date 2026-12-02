@@ -30,6 +30,14 @@ struct CPUJumpCache {
         target_ulong pc;
 #endif
     } array[TB_JMP_CACHE_SIZE];
+    /*
+     * Slots filled since the last flush (single-threaded TCG only), so that
+     * a flush after few lookups does not clear all of the array.
+     * n_dirty > TB_JMP_DIRTY_MAX means the list overflowed.
+     */
+#define TB_JMP_DIRTY_MAX 1024
+    uint32_t n_dirty;
+    uint16_t dirty[TB_JMP_DIRTY_MAX];
 };
 
 static inline TranslationBlock *
@@ -58,6 +66,11 @@ static inline void
 tb_jmp_cache_set(CPUJumpCache *jc, uint32_t hash,
                  TranslationBlock *tb, target_ulong pc)
 {
+    if (jc->n_dirty < TB_JMP_DIRTY_MAX) {
+        jc->dirty[jc->n_dirty++] = hash;
+    } else {
+        jc->n_dirty = TB_JMP_DIRTY_MAX + 1;
+    }
 #if TARGET_TB_PCREL
     jc->array[hash].pc = pc;
     /* Use store_release on tb to ensure pc is written first. */
