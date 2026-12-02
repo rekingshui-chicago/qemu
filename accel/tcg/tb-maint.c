@@ -239,20 +239,23 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 {
     CPUState *cpu;
 
-    if (TARGET_TB_PCREL) {
-        /* A TB may be at any virtual address */
-        CPU_FOREACH(cpu) {
-            tcg_flush_jmp_cache(cpu);
-        }
-    } else {
-        uint32_t h = tb_jmp_cache_hash_func(tb_pc(tb));
+    /*
+     * In this tree a TB is always keyed by its virtual pc, even with
+     * TARGET_TB_PCREL: tb->pc is set unconditionally in tb_gen_code(),
+     * tb_hash_func() hashes it and tb_lookup_cmp() compares it, and the jump
+     * cache is only ever filled with a TB whose tb->pc equals the lookup pc.
+     * So a TB can only live in slot hash(tb->pc); flushing the whole cache
+     * for every invalidated TB (4096 stores each, and every later lookup
+     * then misses) is unnecessary.  This must be revisited if TBs stop being
+     * keyed by pc.
+     */
+    uint32_t h = tb_jmp_cache_hash_func(tb_pc(tb));
 
-        CPU_FOREACH(cpu) {
-            CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPU_FOREACH(cpu) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
-            }
+        if (qatomic_read(&jc->array[h].tb) == tb) {
+            qatomic_set(&jc->array[h].tb, NULL);
         }
     }
 }
